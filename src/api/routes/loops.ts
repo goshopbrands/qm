@@ -1,8 +1,10 @@
+import { canAdministerLoop } from "../loop-administration.ts";
 import { LOOP_ICON_ERROR, validLoopIcon } from "../../loops/loop-store.ts";
 import { boundLoopCron } from "../../loops/authority.ts";
-import { unattendedGrantRefusal } from "../../cron/authority.ts";
+import { authoredNow, reauthored } from "../../cron/authority.ts";
+import { personAtKeyboard } from "../artifact-share.ts";
 import type { AdvisoryLock } from "../../persistence/advisory-lock.ts";
-import type { Loop, LoopState, LoopTriageConfig } from "../../types.ts";
+import type { Loop, LoopState, LoopTriageConfig } from "../../loops/types.ts";
 import { scopeId, type ScopeId } from "../../types.ts";
 import type { CapabilityClaims } from "../../auth/capability-token.ts";
 import type { LoopStore, CreateLoopInput, LoopPatch } from "../../loops/loop-store.ts";
@@ -17,11 +19,10 @@ import { settleGroup } from "../../loops/triage.ts";
 import type { CronStore } from "../../cron/cron-store.ts";
 import { DEFAULT_CRON_TIMEZONE, userScheduleFromBody, validateUserSchedule } from "../../cron/schedule.ts";
 import type { ScopedConfigStore } from "../../resolution/config-store.ts";
-import { consentRequiredRecipient } from "../../triggers/trigger-store.ts";
-import { errMessage, swallow } from "../../util/errors.ts";
+import { errMessage, reportFailure, swallow } from "../../util/errors.ts";
 import { sendJson } from "../http.ts";
 import { isObj, resolveCapabilityDestination } from "./shared.ts";
-import { type ApiCtx, type Route } from "./route.ts";
+import { withActor, type ApiCtx, type Route } from "./route.ts";
 
 export interface LoopServiceDeps {
   lock?: AdvisoryLock;
@@ -45,13 +46,29 @@ interface ActingPrincipal {
   liveHuman: boolean;
 }
 
+export async function inboxPreviewEnabled(deps: ApiCtx["deps"], principalId: string): Promise<boolean> {
+  return (await deps.featureFlags?.enabled("inbox_loops", scopeId("personal", principalId))) === true;
+}
+
+export function forInboxLoopsPeople(routes: Route<ApiCtx>[]): Route<ApiCtx>[] {
+  return routes.map((route) => ({
+    ...route,
+    browser: true,
+    handle: async (ctx) => {
+      if (ctx.actor && !(await inboxPreviewEnabled(ctx.deps, ctx.actor.p)))
+        return sendJson(ctx.res, 403, { error: "feature_disabled" });
+      return route.handle(ctx);
+    },
+  }));
+}
+
 export function actingPrincipal(ctx: ApiCtx): ActingPrincipal | null {
   if (ctx.capability) {
     return {
       actorId: ctx.capability.actorId,
       scopeId: ctx.capability.scopeId as ScopeId,
       capability: ctx.capability,
-      liveHuman: ctx.actor?.p !== undefined || ctx.capability.liveActor === true,
+      liveHuman: ctx.actor?.p !== undefined || (ctx.capability.liveActor === true && personAtKeyboard(ctx.capability)),
     };
   }
   if (ctx.actor?.p) return { actorId: ctx.actor.p, liveHuman: true };
@@ -65,15 +82,6 @@ function requireLiveHuman(ctx: ApiCtx, acting: ActingPrincipal): boolean {
   if (acting.liveHuman) return true;
   sendJson(ctx.res, 403, { error: "human_required", message: "this action requires a live human actor" });
   return false;
-}
-
-export async function canAdministerLoop(ctx: ApiCtx, loop: Loop, acting: ActingPrincipal): Promise<boolean> {
-  const { app } = ctx;
-  if (await app.membershipControlsScope(loop.ownerScopeId)) {
-    return app.managesScope(acting.actorId, loop.ownerScopeId);
-  }
-  if (await app.samePerson(loop.owner, acting.actorId)) return true;
-  return app.managesScope(acting.actorId, loop.ownerScopeId);
 }
 
 export async function loadAdministrable(
@@ -91,7 +99,7 @@ export async function loadAdministrable(
     sendJson(ctx.res, 404, { error: "not_found", message: "no such loop" });
     return null;
   }
-  if (!(await canAdministerLoop(ctx, loop, acting))) {
+  if (!(await canAdministerLoop(ctx.app, loop, acting.capability ?? acting))) {
     sendJson(ctx.res, 403, { error: "forbidden", message: "you may not administer this loop" });
     return null;
   }
@@ -99,21 +107,13 @@ export async function loadAdministrable(
 }
 
 export async function requireLoopAuthority(ctx: ApiCtx, deps: LoopServiceDeps, loop: Loop): Promise<boolean> {
-  let cron;
   try {
-    cron = await boundLoopCron(loop, deps.crons);
+    await boundLoopCron(loop, deps.crons);
   } catch (e) {
     sendJson(ctx.res, 409, { error: "authority_mismatch", message: errMessage(e) });
     return false;
   }
-  if (!cron?.unattendedGrants?.length) return true;
-  const principal = ctx.capability ?? (ctx.actor?.p ? { actorId: ctx.actor.p, liveActor: true } : undefined);
-  const refusal = principal
-    ? await unattendedGrantRefusal(ctx.app, ctx.deps.admin, cron, principal)
-    : "a privileged loop requires a live turn started by its owner";
-  if (!refusal) return true;
-  sendJson(ctx.res, 403, { error: "forbidden", message: refusal });
-  return false;
+  return true;
 }
 
 const GATES = new Set(["auto", "hold"]);
@@ -248,7 +248,6 @@ async function createLoop(ctx: ApiCtx): Promise<void> {
     }
   }
   let destination;
-  let recipientConsent;
   if (b.destinationKey !== undefined) {
     if (typeof b.destinationKey !== "string")
       return sendJson(ctx.res, 400, { error: "bad_request", message: "destinationKey must be a string" });
@@ -259,14 +258,14 @@ async function createLoop(ctx: ApiCtx): Promise<void> {
       return sendJson(ctx.res, 400, { error: "bad_request", message: "destinationKey is not available" });
     if (!requireLiveHuman(ctx, acting)) return;
     destination = resolved.destination;
-    const recipientId = consentRequiredRecipient({ owner: acting.actorId, standing: true, destination });
-    if (recipientId) recipientConsent = { recipientId, status: "pending" as const };
   }
   const ownerScopeId: ScopeId = scopeId("personal", acting.actorId);
   const input: CreateLoopInput = {
     owner: acting.actorId,
     createdBy: acting.actorId,
     ownerScopeId,
+    ...(ctx.capability?.botActor ? { botActor: true } : {}),
+    ...authoredNow(acting.liveHuman),
     name: b.name,
     ...(b.icon !== undefined ? { icon: b.icon as string | null } : {}),
     playbook: b.playbook,
@@ -280,7 +279,6 @@ async function createLoop(ctx: ApiCtx): Promise<void> {
     ...(governor && Object.keys(governor).length > 0 ? { governor } : {}),
     ...(schedule ? { schedule } : {}),
     ...(destination ? { destination } : {}),
-    ...(recipientConsent ? { recipientConsent } : {}),
   };
   let loop: Loop;
   let created: boolean;
@@ -296,6 +294,7 @@ async function createLoop(ctx: ApiCtx): Promise<void> {
         owner: loop.owner,
         createdBy: loop.createdBy,
         ownerScopeId: loop.ownerScopeId,
+        ...(loop.botActor ? { botActor: true } : {}),
         schedule,
         title: `Loop: ${loop.name}`,
         action: `fire loop ${loop.id}`,
@@ -319,10 +318,8 @@ async function listLoops(ctx: ApiCtx): Promise<void> {
   const acting = actingPrincipal(ctx);
   if (!acting) return;
   const all = await deps.store.list();
-  const visible: Loop[] = [];
-  for (const loop of all) {
-    if (await canAdministerLoop(ctx, loop, acting)) visible.push(loop);
-  }
+  const permissions = await ctx.app.loopAdministration(acting.capability ?? acting, all);
+  const visible = all.filter((_loop, i) => permissions[i]);
   return sendJson(ctx.res, 200, { loops: visible });
 }
 
@@ -348,14 +345,6 @@ async function getLoop(ctx: ApiCtx): Promise<void> {
         ? {
             ...item,
             ...(item.sourcePayload ? { sourcePayload: agentSourcePayload(item.sourcePayload, item.source) } : {}),
-            ...(item.inboxPreview
-              ? {
-                  inboxPreview: agentSourcePayload(
-                    item.inboxPreview,
-                    item.source ?? String(item.sourcePayload?.source ?? ""),
-                  ),
-                }
-              : {}),
           }
         : item,
     ),
@@ -438,6 +427,8 @@ async function patchLoop(ctx: ApiCtx): Promise<void> {
   )
     return;
   if (b.shipActions !== undefined) patch.shipActions = shipActions;
+  if (patch.playbookEdit || patch.successCondition || patch.successChecks || patch.shipActions)
+    Object.assign(patch, reauthored(acting.liveHuman, loop));
   const capsResult = capsFromBody(b.caps);
   if (capsResult.invalidField)
     return sendJson(ctx.res, 400, {
@@ -470,31 +461,35 @@ async function patchLoop(ctx: ApiCtx): Promise<void> {
     if (!requireLiveHuman(ctx, acting)) return;
     if (b.destinationKey === null) {
       patch.destination = null;
-      patch.recipientConsent = null;
     } else {
       const resolved = resolveCapabilityDestination(ctx.capability, b.destinationKey);
       if (!resolved.ok || !resolved.destination)
         return sendJson(ctx.res, 400, { error: "bad_request", message: "destinationKey is not available" });
       patch.destination = resolved.destination;
-      const recipientId = consentRequiredRecipient({
-        owner: loop.owner,
-        standing: true,
-        destination: resolved.destination,
-      });
-      patch.recipientConsent = recipientId ? { recipientId, status: "pending" } : null;
     }
   }
   const updated = Object.keys(patch).length > 0 ? await deps.store.update(loop.id, patch) : loop;
   if (!updated) return sendJson(ctx.res, 404, { error: "not_found", message: "no such loop" });
-  if (patch.state !== undefined && loop.cronId && deps.crons) {
+  if (patch.state !== undefined) {
     try {
-      await deps.crons.setEnabled(loop.cronId, patch.state === "enabled");
+      await syncLoopSchedule(deps, loop, patch.state);
     } catch (e) {
-      await deps.store.update(loop.id, { restore: loop });
       return sendJson(ctx.res, 502, { error: "loop_schedule_failed", message: errMessage(e) });
     }
   }
   return sendJson(ctx.res, 200, { loop: updated ?? (await deps.store.get(loop.id)) });
+}
+
+export async function syncLoopSchedule(deps: LoopServiceDeps, loop: Loop, state: LoopState): Promise<void> {
+  if (!loop.cronId || !deps.crons) return;
+  try {
+    await deps.crons.setEnabled(loop.cronId, state === "enabled");
+  } catch (e) {
+    await deps.store
+      .update(loop.id, { restore: loop })
+      .catch((restoreErr: unknown) => reportFailure("loops: restore state after schedule failure", restoreErr));
+    throw e;
+  }
 }
 
 async function deleteLoop(ctx: ApiCtx): Promise<void> {
@@ -687,16 +682,18 @@ async function revokeShipGrant(ctx: ApiCtx): Promise<void> {
   return sendJson(ctx.res, 200, { grant: revoked });
 }
 
-export const loopRoutes: ReadonlyArray<Route<ApiCtx>> = [
-  { method: "POST", path: "/v1/loops", auth: "either", handle: createLoop },
-  { method: "GET", path: "/v1/loops", auth: "either", handle: listLoops },
-  { method: "GET", path: "/v1/loops/:id", auth: "either", handle: getLoop },
-  { method: "PATCH", path: "/v1/loops/:id", auth: "either", handle: patchLoop },
-  { method: "DELETE", path: "/v1/loops/:id", auth: "either", handle: deleteLoop },
-  { method: "POST", path: "/v1/loops/:id/fire", auth: "either", handle: fireLoopNow },
-  { method: "POST", path: "/v1/loops/:id/triage/preview", auth: "source", handle: previewLoopTriage },
-  { method: "POST", path: "/v1/loops/:id/outputs/:outputId/decide", auth: "either", handle: decideOutput },
-  { method: "POST", path: "/v1/loops/:id/grants", auth: "either", handle: graduateShipAction },
-  { method: "POST", path: "/v1/loops/:id/autopilot", auth: "either", handle: setAutopilot },
+export const loopRoutes: ReadonlyArray<Route<ApiCtx>> = withActor("query.principalId", [
+  ...forInboxLoopsPeople([
+    { method: "POST", path: "/v1/loops/:id/triage/preview", auth: "source", handle: previewLoopTriage },
+    { method: "POST", path: "/v1/loops", auth: "either", handle: createLoop },
+    { method: "GET", path: "/v1/loops", auth: "either", handle: listLoops },
+    { method: "GET", path: "/v1/loops/:id", auth: "either", handle: getLoop },
+    { method: "PATCH", path: "/v1/loops/:id", auth: "either", handle: patchLoop },
+    { method: "DELETE", path: "/v1/loops/:id", auth: "either", handle: deleteLoop },
+    { method: "POST", path: "/v1/loops/:id/fire", auth: "either", handle: fireLoopNow },
+    { method: "POST", path: "/v1/loops/:id/outputs/:outputId/decide", auth: "either", handle: decideOutput },
+    { method: "POST", path: "/v1/loops/:id/grants", auth: "either", handle: graduateShipAction },
+    { method: "POST", path: "/v1/loops/:id/autopilot", auth: "either", handle: setAutopilot },
+  ]),
   { method: "DELETE", path: "/v1/loops/:id/grants/:grantId", auth: "either", handle: revokeShipGrant },
-];
+]);

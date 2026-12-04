@@ -16,8 +16,8 @@ import {
 } from "./shared-deploy-provider.ts";
 import { makeTar } from "../sandbox/tar.ts";
 import { E2bSandboxGoneError, runE2bScript, type E2bClient, type E2bSession } from "../sandbox/e2b-client.ts";
-import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
-import { createNoopAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
+import type { DurableMap } from "../persistence/durable-map.ts";
+import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import { createKeyedQueue } from "../util/async.ts";
 import { shq } from "../util/shell.ts";
 import { execFailure, swallow } from "../util/errors.ts";
@@ -50,8 +50,8 @@ export interface E2bDeployProviderOptions {
   readyWindowSec?: number;
   idleTimeoutSec?: number;
   resolveCacheMs?: number;
-  store?: DurableMap<StoredE2bDeployBody>;
-  advisoryLock?: AdvisoryLock;
+  store: DurableMap<StoredE2bDeployBody>;
+  advisoryLock: AdvisoryLock;
   onError?: AppErrorSink;
 }
 
@@ -62,8 +62,8 @@ export function createE2bDeployProvider(opts: E2bDeployProviderOptions): DeployP
   const readyWindowSec = opts.readyWindowSec ?? READY_WINDOW_SEC_DEFAULT;
   const idleTimeoutMs = (opts.idleTimeoutSec ?? E2B_DEPLOY_IDLE_TIMEOUT_SEC) * 1000;
   const resolveCacheMs = opts.resolveCacheMs ?? RESOLVE_CACHE_MS_DEFAULT;
-  const store = opts.store ?? createMemoryMap<StoredE2bDeployBody>();
-  const advisoryLock = opts.advisoryLock ?? createNoopAdvisoryLock();
+  const store = opts.store;
+  const advisoryLock = opts.advisoryLock;
   const queue = createKeyedQueue<string>();
   const resolveCache = new LRUCache<string, DeployEndpoint>({
     max: RESOLVE_CACHE_MAX,
@@ -109,8 +109,10 @@ export function createE2bDeployProvider(opts: E2bDeployProviderOptions): DeployP
     });
   }
 
-  const forget = (d: Deployment): Promise<void> =>
-    store.delete(d.id).catch((err) => swallow("e2b-deploy: drop dead body pointer", err));
+  const forget = (d: Deployment, sandboxId: string): Promise<unknown> =>
+    store
+      .deleteIf(d.id, (cur) => cur.sandboxId === sandboxId)
+      .catch((err) => swallow("e2b-deploy: drop dead body pointer", err));
 
   async function connectStored(d: Deployment): Promise<{ stored: StoredE2bDeployBody; session: E2bSession } | null> {
     const stored = await store.get(d.id);
@@ -119,7 +121,7 @@ export function createE2bDeployProvider(opts: E2bDeployProviderOptions): DeployP
       return { stored, session: await client.connect(stored.sandboxId) };
     } catch (e) {
       if (!(e instanceof E2bSandboxGoneError)) throw e;
-      await forget(d);
+      await forget(d, stored.sandboxId);
       return null;
     }
   }
@@ -132,7 +134,7 @@ export function createE2bDeployProvider(opts: E2bDeployProviderOptions): DeployP
       return stored;
     } catch (e) {
       if (!(e instanceof E2bSandboxGoneError)) throw e;
-      await forget(d);
+      await forget(d, stored.sandboxId);
       return null;
     }
   }
@@ -159,7 +161,6 @@ export function createE2bDeployProvider(opts: E2bDeployProviderOptions): DeployP
           timeoutMs: d.alwaysOn ? ALWAYS_ON_TIMEOUT_MS : idleTimeoutMs,
           autoPause: true,
           autoResume: true,
-          privateTraffic: true,
         });
         try {
           await install(d, session, version);
@@ -204,7 +205,7 @@ export function createE2bDeployProvider(opts: E2bDeployProviderOptions): DeployP
         const stored = await store.get(d.id);
         if (stored) await client.kill(stored.sandboxId);
         await killStrays(d);
-        await forget(d);
+        await store.delete(d.id).catch((err) => swallow("e2b-deploy: destroy clear pointer", err));
       }),
   };
 }

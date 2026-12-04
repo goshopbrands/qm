@@ -7,7 +7,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "../src/api/server.ts";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 import { testConfig } from "./support/test-config.ts";
 import { CREDENTIAL_BROKER_AUD, DEPLOY_RELEASE_AUD, mintCapabilityToken } from "../src/auth/capability-token.ts";
 import { CAPABILITY_HEADER } from "../src/api/contract.ts";
@@ -29,7 +31,9 @@ test("deploy release endpoint serves only the release pinned by its capability",
     SECRET,
   );
   const server = createServer(built.app, {
+    replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
     signingSecret: SECRET,
+    capabilitySecret: SECRET,
     deployReleaseTransfer: built.deployReleaseTransfer,
   });
   server.listen(0);

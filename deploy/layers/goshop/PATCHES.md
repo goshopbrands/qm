@@ -24,38 +24,19 @@ reworked the same code.
 Merge release tags (`v0.1.x`), not upstream `main`, unless deliberately taking unreleased
 changes.
 
-## Patch 1: the portal relay frames forwarded request bodies
+## Patch 1: retired
 
-**Status:** routing retired 2026-09-29 in the v0.1.13 sync; body framing active since 2026-09-14.
+The portal relay's request-body framing was retired on 2026-12-04 in the v0.1.19 sync. Upstream
+now frames every relayed body itself ("Frame every request body the portal relays, so DELETE
+bodies arrive"), and `plugins/portal/test/apps-host-forwarding.test.ts`, including its
+request-smuggling cases, passes on upstream's `plugins/portal/src/proxy.ts`. The test stays as a
+regression test. The patch's app-subdomain routing had already been retired in the v0.1.13 sync.
 
-**History.** This patch originally also forwarded app subdomains (`*.apps.qm.goshopbrands.com`)
-from the portal to core on Fly. Upstream v0.1.13 does that itself ("Serve isolated app origins
-through the portal ingress": `proxyToAppHost` in `plugins/portal/src/proxy.ts`), keyed on the
-same `DEPLOY_APPS_DOMAIN` setting, so the fork's routing was dropped in favour of upstream's.
-One behavior differs from the old patch: the bare apps domain (`apps.qm.goshopbrands.com`) now
-gets a 404 from the portal.
-
-**Problem.** Upstream's shared `relay` pipes request bodies without framing them, so a body on a
-GET, HEAD, DELETE, or OPTIONS request reaches core as a second, smuggled request with arbitrary
-headers, including core trust headers such as `x-as-principal`. The app-host route is public, so
-without this fix the hole is reachable without signing in.
-
-**Change.** `relay` re-frames every forwarded request body from the incoming `Content-Length` or
-`Transfer-Encoding` (`framedHeaders` in `plugins/portal/src/proxy.ts`). Nothing else in the portal
-differs from upstream for this patch.
-
-**Files.**
-
-- `plugins/portal/src/proxy.ts`: `framedHeaders`, used by `relay`
-- `plugins/portal/test/apps-host-forwarding.test.ts`: outcome tests for the app-host route,
-  including the smuggling cases; also the retirement probe
-
-**Deployment settings it relies on** (all upstream settings, unchanged by the routing retirement):
+The app-host settings the patch relied on are upstream settings and stay in place:
 
 - `publicUrl` `https://qm.goshopbrands.com` in the deployment config
 - `env.core.DEPLOY_APPS_DOMAIN`, `env.portal.DEPLOY_APPS_DOMAIN`, and `env.web-ui.DEPLOY_APPS_DOMAIN`
-  set to `apps.qm.goshopbrands.com`; core and portal must always change together, and web-ui
-  needs it to allow the owner shell to frame its chat panel
+  set to `apps.qm.goshopbrands.com`; core and portal must always change together
 - `AWS_DEPLOY_GATE_SECRET` (32+ characters) on `goshop-core`
 - `PORTAL_SESSION_SECRET` on `goshop-core`, same value as on `goshop-portal`; the CLI does not
   deliver it to core on Fly, so it is set directly with `fly secrets set`, and it must be
@@ -64,17 +45,6 @@ differs from upstream for this patch.
   baked into their boot command, so `goshop-portal.fly.dev` must keep routing to the portal
 - DNS for `qm.goshopbrands.com` and `*.apps.qm.goshopbrands.com` pointing at `goshop-portal`,
   plus `_acme-challenge` CNAMEs, with Fly certificates for both names on `goshop-portal`
-
-**Retirement signal.** `check-patches.sh` copies the outcome tests into a clean checkout of the
-upstream ref, installs that ref's portal dependencies, and runs them. If they all pass, upstream
-now frames relayed bodies itself.
-
-**Retirement steps.**
-
-1. Take upstream's version of `plugins/portal/src/proxy.ts`.
-2. Keep `plugins/portal/test/apps-host-forwarding.test.ts` as a regression test only if it passes
-   on upstream code; otherwise delete it.
-3. Remove this section.
 
 ## Patch 2: legacy volume-backed Fly deploy provider
 
@@ -91,8 +61,9 @@ and archive and restore. See `docs/fly-legacy-deployments.md`.
 
 **Files.** `docs/fly-legacy-deployments.md`, `src/api/deps.ts`,
 `src/api/routes/deploy-releases.ts`, `src/api/routes/index.ts`,
-`src/auth/capability-token.ts`, `src/config.ts`, `src/deploy/deploy-service.ts`,
-`src/deploy/legacy-fly-deploy-provider.ts`, `src/tools/primitives.ts`, `src/wiring.ts`, and
+`src/auth/capability-token.ts`, `src/deploy/deploy-settings.ts`, `src/deploy/deploy-service.ts`,
+`src/deploy/live-edits.ts`, `src/deploy/legacy-fly-deploy-provider.ts`, `src/tools/primitives.ts`,
+`src/wiring.ts`, and
 tests `test/legacy-fly-deploy-provider.test.ts`, `test/deploy-provider-selection.test.ts`,
 `test/deploy-release-endpoint.test.ts`, `test/config.test.ts`.
 
@@ -101,8 +72,13 @@ call must go through `providerFor(d)`, never `deps.provider` directly, or legacy
 sent to the current provider. v0.1.13 added such a call in `setDeploymentAlwaysOn`, and v0.1.15
 added three (`rotationDue` and `park` in `rotateDeployment`, `rotationDue` in
 `maintainDeployments`); each was fixed in its sync and is covered by
-`test/deploy-provider-selection.test.ts`. `check-patches.sh` lists new `deps.provider.` calls in
-that file.
+`test/deploy-provider-selection.test.ts`. v0.1.19 added eight more: `reconcile` (which now takes
+the deployment's git bundle), `resolveEndpoint`, the app size cap in redeploy, push and source
+edits, `rotationDue` in maintenance, and `liveEdit`. Each goes through `providerFor`, and the new
+`src/deploy/live-edits.ts` takes `providerFor` instead of a single provider. Only creating a new
+deployment uses the current provider directly, because legacy deployments are a fixed list of
+existing IDs. Idle reaping skips scale-to-zero providers per deployment, not with upstream's
+fleet-wide early return. `check-patches.sh` lists new `deps.provider.` calls in that file.
 
 `/v1/deploy-releases/:id` is a `public` raw route that checks its own capability (signature,
 audience, expiry, and the exact release id) in the handler. Since v0.1.15 the server gate runs
@@ -132,7 +108,8 @@ Upstream v0.1.13 added optional durable `/data` volumes for its own Fly provider
 it on refuses redeploys of apps already published without a volume, so it is left off until the
 legacy apps are migrated deliberately.
 
-**Deployment settings.** `FLY_LEGACY_DEPLOYMENT_IDS` as a secret on `goshop-core`. Deploy core with `qm up --build-from=<this checkout>`; plain `qm up` pulls
+**Deployment settings.** `FLY_LEGACY_DEPLOYMENT_IDS` as a secret on `goshop-core`, parsed in
+`src/deploy/deploy-settings.ts` since v0.1.19 moved deploy settings out of `src/config.ts`. Deploy core with `qm up --build-from=<this checkout>`; plain `qm up` pulls
 upstream images that lack this patch.
 
 **Apps and their data.**
@@ -166,107 +143,19 @@ that provider.
 4. When the list is empty, take upstream's versions of the files above, delete the
    legacy-only files, and remove this section.
 
-## Patch 3: the browse seed skill is removed
+## Patch 3: retired
 
-**Status:** active since 2026-09-22.
+The deletion of `skills-seed/browse` was retired on 2026-12-04 in the v0.1.19 sync. Upstream's
+skill now installs its runtime on computers that lack it (`skills-seed/browse/install-runtime.sh`),
+which was the problem the deletion worked around on the sprites backend, and v0.1.19's
+`fly/Dockerfile` copies that script, so the deletion broke the sandbox image build.
 
-**Problem.** Upstream's `browse` seed skill tells the agent the browser runtime is already
-on its computer — "The runtime is already on your computer at `/opt/browser-engine/venv` —
-do not pip install." That is true only on the `aws` and `local` sandbox backends, which boot
-the `qm-sandbox-base` image that `fly/Dockerfile` builds with `INSTALL_BROWSER_ENGINE=1`.
-This deployment runs `SANDBOX_BACKEND=sprites`. Sprites is a managed microVM service that
-boots its own stock Ubuntu rootfs; the Sprites API takes no image (`createSprite` accepts
-only `ramMB`, `cpus`, `region`, `storageGB`), so `/opt/browser-engine` cannot exist there and
-never will under this backend. The same holds for `smolmachines`, `e2b`, and `modal`. Core
-installs every directory under `skills-seed/` for every org regardless of backend, so the
-agent advertises browsing, accepts the task, creates and bills a real Kernel browser, and
-only then dies on `ModuleNotFoundError: browser_use`.
-
-A deployment-layer skill cannot override a live seed skill: a layer skill whose name
-collides with a published non-layer skill makes the whole layer PUT fail
-(`src/deployment/deployment-layer-store.ts`, `deployment layer skill "…" collides with an
-existing non-layer skill`), which would take down every layer tool and connector, not just
-browse. Archiving the seed record first does clear that collision — `foreignSkillCollision`
-skips archived skills — but it does not help, because `src/skills/seed.ts` re-reviews and
-re-publishes an archived seed skill on the next core boot, leaving two published `browse`
-skills and breaking the layer again. Deleting the seed directory is the only durable
-fork-local gate.
-
-That changed in v0.1.15: `installSeedSkills` now skips a seed record an admin archived
-("Keep admin-archived catalog skills archived across restarts"; `respectArchived` in
-`src/skills/seed.ts`), so an admin archive holds across deploys on its own. That opens a
-retirement path that does not wait for upstream to fix the skill text: confirm production's
-org-scoped `browse` record is archived, restore the directory, deploy, and confirm the record is
-still archived after core boots. The archive lives in the database, so a fresh database would
-install `browse` published. The v0.1.15 sync kept the deletion because it could not confirm the
-production record's state.
-
-**Change.** `skills-seed/browse/` is deleted. Nothing else is touched, to keep the core diff
-to a single directory and the retirement to a single `git checkout`.
-
-Core's browse support stays in place without a skill to use it: the orchestrator still injects
-`BROWSE_LAB_MAX_STEPS`, `BROWSE_LAB_MODEL`, and `BROWSE_LAB_MODEL_PROVIDER` into sandboxes, and
-on all-internal turns also `BROWSE_LAB_BASE_URL` and a `BROWSE_LAB_MODEL_TOKEN` for
-`/v1/browser-model/chat/completions`; the admin model settings still offer a browse model.
-None of these resolves a skill, so none errors.
-
-Two references to the skill are knowingly left dangling, because removing them would mean
-patching 55 more core files and taking a merge conflict on each at every upstream sync:
-
-- `skills-seed/popular-web-designs/templates/*.md` (54 files) each end with "Verify visual
-  accuracy with `browse` after generating." These ride into the sandbox as skill assets, so
-  an agent rendering a template is pointed at a skill it will not find. The risk is that it
-  hunts for the skill, or installs `browser-use` by hand — the very thing this patch exists
-  to prevent.
-- `plugins/admin/ui/settings-credentials.ts` still describes the service-credential delivery
-  picker's browser-provider key as being "for the browse skill".
-
-If the template line proves to cause real confusion, remove it in a follow-up patch rather
-than folding it into this one.
-
-**One-time operator step.** Deleting the directory stops future installs but does not archive
-the record already published in Postgres — the seed installer only ever upserts. Archive the
-existing org-scoped `browse` skill once, from the admin Skills tab. It stays archived,
-because with the seed directory gone nothing re-publishes it.
-
-**Files.** `skills-seed/browse/` (deleted).
-
-**Deployment settings it relies on.** Deploy core with `qm up --build-from=<this checkout>`.
-The deletion only reaches a deployment through `deploy/core/Dockerfile`'s
-`COPY skills-seed ./skills-seed`; a plain `qm up` pulls the upstream image, which still ships
-`skills-seed/browse`. Since v0.1.15 that boot leaves the archived record archived, but a fresh
-database, or a record that was deleted rather than archived, gets `browse` published.
-
-**Retirement signal.** `check-patches.sh` reads upstream's `skills-seed/browse/SKILL.md` and
-reports a retire candidate when the unconditional pre-baked-runtime claim is gone — that is,
-when upstream has either gated the skill by backend or pointed it at a bootstrap that
-installs the runtime on imageless machines. It also lists upstream commits touching the skill
-and `fly/Dockerfile`, and reports the archive-based retire option while upstream's seed installer
-respects admin archives.
-
-**Retirement steps.**
-
-1. Restore upstream's `skills-seed/browse/` (`git checkout <ref> -- skills-seed/browse`).
-2. Boot a fresh sprite and confirm the runner reaches
-   `{"outcome":"done","answer":"…"}` against `https://example.com` — upstream's fix has to
-   work on an imageless backend, not just compile.
-3. Un-archive the `browse` skill in the admin Skills tab.
-4. Remove this section.
-
-**Merge conflicts.** Because this patch deletes a core directory, any upstream edit to a file
-under `skills-seed/browse/` arrives as a modify/delete conflict (`deleted by us`). Keep the
-deletion — `git rm -r skills-seed/browse` — unless `check-patches.sh` reports a retire
-candidate. This is the one place where the `update-qm` skill's usual "resolve core conflicts
-in upstream's favour" rule does not apply.
-
-**If browse is wanted back before upstream fixes it.** The bootstrap belongs in a layer
-_tool_, not a layer skill: `install.files` converge by content hash on every provision and
-reach imageless machines, and tools do not collide with seed skill names. That needs this
-deployment's `sandbox/` directory (absent today, so `up` currently skips layer sync
-entirely), plus confirmation that the stock sprite image has `python3-venv` and that
-`pypi.org` and `files.pythonhosted.org` pass the egress proxy. For the skill text, a layer skill
-named `browse` can now replace the seed: once the seed record is archived,
-`foreignSkillCollision` skips it and the seed installer leaves it archived.
+Restoring the directory changes nothing in production on its own. Production's only `browse`
+record (org scope, created by `system:skills-seed`) was confirmed archived on 2026-12-04, and the
+seed installer leaves an archived record of its own archived across boots (`respectArchived` in
+`src/skills/seed.ts`). To turn browse on, run it on a fresh sprite first and confirm the runner
+reaches `{"outcome":"done","answer":"…"}` against `https://example.com`, including the runtime
+install through the egress proxy, then un-archive the skill in the admin Skills page.
 
 ## Patch 4: org manager role
 
@@ -286,13 +175,13 @@ an org admin's powers, in the dashboard and through the agent, except in two are
   Slack mirror, ambient judgments, or ack-emoji picks, reset or edit another user's personal
   data, or use another scope's sandbox through the agent (`canUseSandboxScope`).
 
-Also under privacy: the auto-flagger test (it samples every scope's recent messages) stays org
-admin only, and the powers below are fenced to what the manager can read. Promoting a skill
+Also under privacy, the powers below are fenced to what the manager can read. Promoting a skill
 org-wide needs its source scope to be readable, skill-pack import targets must be readable,
 only the person who registered a pack can change its `url` or `ref` (the pack fetches with its
 creator's GitHub login), a manager cannot register a pack that fetches with an org credential,
 and cron output can go only to a readable channel, the manager, or the
-cron's owner, with no client-supplied audience. A manager changing an existing service
+cron's owner, on behalf of only the manager or the cron's owner (upstream refuses a
+client-supplied audience for everyone since v0.1.19). A manager changing an existing service
 credential, custom provider, or authenticated MCP server must re-enter its secret, so they
 cannot redirect a secret someone else entered; a per-user MCP server they set must live on its
 credential host, since it receives each caller's own token. An `oauth-user` MCP server (added
@@ -314,7 +203,8 @@ take the same scope check `PUT` had.
 
 Everything else is allowed, decided 2026-09-29: org-wide settings, Spend, cron output
 destinations and model runtimes for crons in scopes they can read, skill-pack import, sync, and
-edit, broker session revocation, promoting a skill org-wide, and unattended cron grants. A
+edit, broker session revocation, and promoting a skill org-wide. (Unattended cron grants were
+also allowed; v0.1.19 removed them upstream, because a fire now carries its owner's authority.) A
 manager's agent has the same API access, but the orchestrator's "Acting for an org admin" prompt
 (which tells the agent it may work around refusals) and its org-memory self-write stay org admin
 only.
@@ -325,6 +215,28 @@ admin's agent; the audit log records who wrote them. A manager can also add a cu
 provider and make it the org's default model, which sends every scope's prompts to that
 provider's endpoint; both settings were allowed on 2026-09-29 and are left for the operator to
 reconsider.
+
+Decided by the operator on 2026-12-04 in the v0.1.19 sync:
+
+- Denied: offboarding and reactivating a user, which changes who can sign in, like grants and
+  teammate invites.
+- Denied: the memory registry (`/v1/admin/memory-registry/…`: memory brains, their bindings,
+  and member brains). A brain receives the memory of every scope bound to it, which is the same
+  reason decision rules are denied.
+- Denied: the `app-handle` resource, which renames every published app's address.
+- Allowed: the `spend-limit` and `app-edit-runtime` resources, like Spend and the other runtime
+  settings.
+
+Since v0.1.19 the user detail, onboarding, and reset routes accept a user ID as well as a
+principal, so they are `narrowed`: each handler resolves the person first and then checks that the
+manager can read that person's personal scope (`readableAdminUser` in
+`src/api/routes/admin/users.ts`). A manager's user page hides the offboarding card, since
+offboarding is denied.
+
+A memory brain's secret link treats a manager as a member: `adminStanding` reports `admin` only
+for `org_admin`, so a manager can set the secret only of a brain they own, and only while member
+brains are on. Upstream removed the runs and metrics pages, the auto-flagger test route, and
+six admin resources, so their manager rules were dropped.
 
 Org admins are unchanged. Roles are granted in the dashboard's Users view; `ADMIN_GRANTS` also
 accepts `:org_manager`.
@@ -339,32 +251,48 @@ same rule: an upstream resource added later is refused to managers until classif
 `test/admin-manager-role.test.ts` fails while any route or resource is unclassified, and while any
 rule names a route that no longer exists, so a removed route cannot return pre-classified.
 
-The orchestrator's `actorIsOrgAdmin` requires `role === "org_admin"`. It gates the "Acting for
-an org admin" prompt, the org-memory self-write, and upstream's native `admin` tool (added in
-v0.1.15), whose guardrails live in that prompt. A manager's live turn keeps the self-API admin
-access it had before (fenced per route by `authorizeAdmin`) and the tool's `whoami` action; a
-cron the manager granted `admin.*` scopes still gets the tool through those grants.
+The orchestrator's `actorIsOrgAdmin` (`src/core/orchestrator/capability-tokens.ts`) requires
+`role === "org_admin"`. It gates the org-memory self-write and upstream's native `admin` tool's
+operations (added in v0.1.15). The "Acting for an org admin" prompt
+(`src/core/orchestrator/turn-prompt.ts`) also requires an `org_admin` in the conversation. A
+manager's live turn keeps the self-API admin access it had before (fenced per route by
+`authorizeAdmin`) and the tool's `whoami` action.
+
+The web UI hides controls a manager cannot use, from the whoami `manager` permission
+(`adminPermissions` in `src/api/routes/admin/scope-config.ts`). The browser session honors an
+impersonation cookie only for an `org_admin` (`src/api/browser-session.ts`), in addition to the
+portal's check.
 
 **Files.** `src/admin/manager-access.ts` (new), `src/admin/admin-grant-store.ts`,
-`src/admin/admin-service.ts`, `src/api/routes/shared.ts`, `src/api/routes/admin/common.ts`,
-`src/api/routes/admin/scope-config.ts`, `src/api/routes/admin/memory.ts`,
-`src/api/routes/admin/files.ts`, `src/api/routes/admin/artifacts.ts`,
-`src/api/routes/admin/users.ts`, `src/api/routes/admin/sessions.ts` (no raw model requests for
-managers), `src/api/routes/skill-packs.ts` (readable import targets; pack source changes by its
-creator only), `src/api/app-sessions.ts` (promotion from readable scopes), `src/core/orchestrator.ts` (admin
-prompt, org-memory self-write, and native admin tool for org admins only), `src/api/routes/admin-resources.ts`
-(secret re-entry), `src/api/routes/admin/custom-providers.ts`, and `src/api/routes/admin/mcp-servers.ts` (secret
-re-entry; `oauth-user` endpoints on the credential host; no overlapping `oauth-user` credential
-hosts), `src/api/routes/admin/principal-links.ts` (an org admin sign-in cannot be linked onto a
+`src/admin/admin-service.ts`, `src/api/routes/shared.ts` (`authorizeAdmin`, `adminStanding`),
+`src/api/routes/admin/common.ts`, `src/api/routes/admin/scope-config.ts`,
+`src/api/routes/admin/memory.ts`, `src/api/routes/admin/files.ts`,
+`src/api/routes/admin/artifacts.ts`, `src/api/routes/admin/users.ts` (user routes checked
+against the resolved person),
+`src/api/routes/admin/sessions.ts` (no raw model requests for managers),
+`src/api/routes/skill-packs.ts` (readable import targets; pack source changes by its creator
+only), `src/api/app-sessions.ts` (promotion from readable scopes),
+`src/core/orchestrator/capability-tokens.ts` and `src/core/orchestrator/turn-prompt.ts` (admin
+prompt, org-memory self-write, and native admin tool for org admins only),
+`src/api/browser-session.ts` (impersonation for org admins only),
+`src/api/routes/admin-resources.ts` (secret re-entry), `src/api/routes/admin/custom-providers.ts`,
+and `src/api/routes/admin/mcp-servers.ts` (secret re-entry; `oauth-user` endpoints on the
+credential host; no overlapping `oauth-user` credential hosts),
+`src/api/routes/admin/principal-links.ts` (an org admin sign-in cannot be linked onto a
 non-admin identity), `src/wiring.ts` (`canUseSandboxScope` bypass is org admin only),
 `plugins/portal/src/index.ts` (impersonation needs `org_admin`; the admin-login link checks
-`isAdmin` on the probe result), `plugins/admin/public/index.html` (role from whoami; managers get
-no "open web UI as" buttons), `plugins/admin/ui/users.ts` (Make manager; Revoke removes both
-roles; no role, impersonation, or teammate invite controls for managers),
-`plugins/admin/ui/user-detail.ts` (the keychain card is hidden when refused), and tests
-`test/admin-manager-role.test.ts`, `plugins/portal/test/router.test.ts`,
-`plugins/portal/test/admin-login-role.test.ts`, `plugins/portal/test/api-cors.test.ts` (its fake
-whoami reports the admin role), `plugins/admin/test/manager-users-view.test.ts`.
+`isAdmin` on the probe result), `plugins/web-ui/src/admin/sections.ts` and
+`plugins/web-ui/src/settings.ts` (`fullAdmin` from the whoami permissions),
+`plugins/web-ui/src/admin/users.ts` (Make manager; Revoke removes both roles; no role,
+impersonation, or teammate invite controls for managers), `plugins/web-ui/src/admin/user-detail.ts`
+(the keychain card is hidden when refused; no impersonation link or offboarding card for
+managers), and tests
+`test/admin-manager-role.test.ts`, `test/memory-brain-secret-drop.test.ts` (a manager cannot set
+a brain's secret), `plugins/portal/test/router.test.ts`,
+`plugins/portal/test/admin-login-role.test.ts`, and `plugins/portal/test/api-cors.test.ts` and
+`plugins/portal/test/proxy-errors.test.ts` (their fake whoami reports the admin role),
+`plugins/web-ui/test/admin/manager-users-view.test.ts`, `plugins/web-ui/test/admin/fixture.ts`,
+and `plugins/web-ui/test/admin/users-page.test.ts` (Revoke sends both deletes).
 
 **On every upstream sync.** `check-patches.sh` lists admin routes, admin resources, and
 admin-status checks that upstream added. For each one, ask the operator whether managers should

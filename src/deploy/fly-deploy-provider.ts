@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { DNS_LABEL_MAX, isDnsLabel } from "../../plugins/chassis/src/dns-label.ts";
 import { gzipSync } from "node:zlib";
 import type { Deployment, DeploymentVersion } from "./deploy-store.ts";
 import type { DeployEndpoint, DeployProvider } from "./deploy-provider.ts";
@@ -32,7 +33,6 @@ const APP_READY_TIMEOUT_MS = 90_000;
 const POLL_INTERVAL_MS = 1_000;
 const API_TIMEOUT_MS = 30_000;
 export const DEPARTING_VOLUME_STATES = new Set(["scheduling_destroy", "pending_destroy", "destroying", "destroyed"]);
-const APP_ALREADY_TAKEN = /already\s+(exists|been\s+taken)|name\s+is\s+taken/i;
 
 interface FlyApp {
   name: string;
@@ -215,10 +215,9 @@ function createFlyMachinesApi(opts: { token: string; fetchImpl?: typeof fetch })
       }
       const r = await request("POST", "/apps", { app_name: appName, org_slug: orgSlug, network: appName });
       if (r.ok) return;
-      if (r.status !== 409 && r.status !== 422 && !APP_ALREADY_TAKEN.test(r.text)) {
-        throw failure(`create app ${appName}`, r);
-      }
-      const found = await getApp(appName);
+      const found = await getApp(appName).catch((e: unknown) => {
+        throw new Error(failure(`create app ${appName}`, r).message, { cause: e });
+      });
       if (!found) throw failure(`create app ${appName}`, r);
       assertOwned(appName, orgSlug, found);
     },
@@ -364,11 +363,8 @@ export function createFlyDeployProvider(opts: FlyDeployProviderOptions): DeployP
   const checked = recentAppChecks();
 
   function ensureConfigured(): void {
-    if (
-      opts.sharedAppName &&
-      (opts.sharedAppName.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(opts.sharedAppName))
-    )
-      throw new Error("Fly shared app name must be a lowercase DNS label no longer than 63 characters");
+    if (opts.sharedAppName && !isDnsLabel(opts.sharedAppName))
+      throw new Error(`Fly shared app name must be a lowercase DNS label no longer than ${DNS_LABEL_MAX} characters`);
     if (opts.sharedAppName && (!opts.portStore || !opts.dataVolumeSizeGb || !opts.configStore))
       throw new Error("Fly shared apps require persistent port assignments and durable storage");
     if (opts.dataVolumeSizeGb && !opts.configStore)
@@ -383,10 +379,7 @@ export function createFlyDeployProvider(opts: FlyDeployProviderOptions): DeployP
     if (!opts.appPrefix && !opts.sharedAppName) throw new Error("FLY_DEPLOY_APP_PREFIX not set (DEPLOY_PROVIDER=fly)");
     if (!opts.baseImage) throw new Error("FLY_DEPLOY_BASE_IMAGE not set (DEPLOY_PROVIDER=fly)");
     if (!opts.org) throw new Error("FLY_ORG not set (DEPLOY_PROVIDER=fly)");
-    if (
-      !opts.sharedAppName &&
-      (opts.appPrefix.length > 26 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(opts.appPrefix))
-    ) {
+    if (!opts.sharedAppName && (opts.appPrefix.length > 26 || !isDnsLabel(opts.appPrefix))) {
       throw new Error("FLY_DEPLOY_APP_PREFIX must be a lowercase DNS label no longer than 26 characters");
     }
   }
@@ -417,12 +410,6 @@ export function createFlyDeployProvider(opts: FlyDeployProviderOptions): DeployP
 
   async function bundleBase64(version: DeploymentVersion): Promise<string> {
     const tree = await readTree(version.snapshotDir, { tolerateMissing: true });
-    const sourceBytes = tree.reduce((total, file) => total + file.data.byteLength, 0);
-    if (sourceBytes > MAX_BUNDLE_SOURCE_BYTES) {
-      throw new Error(
-        `the app source is too large for the Fly deploy provider: ${sourceBytes} bytes, maximum ${MAX_BUNDLE_SOURCE_BYTES} bytes`,
-      );
-    }
     const encoded = gzipSync(await makeTar(tree)).toString("base64");
     if (encoded.length > MAX_BUNDLE_BASE64_BYTES) {
       throw new Error(
@@ -516,7 +503,11 @@ export function createFlyDeployProvider(opts: FlyDeployProviderOptions): DeployP
   }
 
   return {
-    profile: { managedScaleToZero: !!opts.sharedAppName, ...(opts.dataVolumeSizeGb ? { dataDir: "/data" } : {}) },
+    profile: {
+      managedScaleToZero: !!opts.sharedAppName,
+      maxAppBytes: MAX_BUNDLE_SOURCE_BYTES,
+      ...(opts.dataVolumeSizeGb ? { dataDir: "/data" } : {}),
+    },
 
     async resolveEndpoint(d, version) {
       if (!checked.has(d.id)) {

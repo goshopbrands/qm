@@ -28,11 +28,13 @@ import {
   type PorterClientLike,
   type PorterSandboxLike,
 } from "../sandbox/porter-client.ts";
-import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
-import { createNoopAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
+import type { DurableMap } from "../persistence/durable-map.ts";
+import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import { createKeyedQueue } from "../util/async.ts";
 import { shq } from "../util/shell.ts";
-import { errMessage, execFailure, swallow, swallowAs } from "../util/errors.ts";
+import { appHostLabel } from "../tenants/app-handle.ts";
+import { tenantAppHandle } from "../tenants/settings.ts";
+import { execFailure, swallow, swallowAs } from "../util/errors.ts";
 
 const APP_DIR = "/app";
 const HOME_DIR = "/root";
@@ -56,6 +58,7 @@ export interface StoredPorterDeployBody {
   name: string;
   host: string;
   port?: number;
+  domain?: string;
   createdAtMs: number;
 }
 
@@ -71,8 +74,8 @@ export interface PorterDeployProviderOptions {
   readyWindowSec?: number;
   resolveCacheMs?: number;
   client?: PorterClientLike;
-  store?: DurableMap<StoredPorterDeployBody>;
-  advisoryLock?: AdvisoryLock;
+  store: DurableMap<StoredPorterDeployBody>;
+  advisoryLock: AdvisoryLock;
   onError?: AppErrorSink;
 }
 
@@ -84,8 +87,8 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
   const appPort = opts.appPort ?? APP_PORT_DEFAULT;
   const readyWindowSec = opts.readyWindowSec ?? APP_READY_WINDOW_SEC_DEFAULT;
   const resolveCacheMs = opts.resolveCacheMs ?? RESOLVE_CACHE_MS_DEFAULT;
-  const store = opts.store ?? createMemoryMap<StoredPorterDeployBody>();
-  const advisoryLock = opts.advisoryLock ?? createNoopAdvisoryLock();
+  const store = opts.store;
+  const advisoryLock = opts.advisoryLock;
   const queue = createKeyedQueue<string>();
   const client: PorterClientLike =
     opts.client ??
@@ -101,8 +104,12 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
 
   const baseName = (d: Deployment): string => `${prefix}-app-${d.id.slice(0, 12).toLowerCase()}`;
   const volumeName = (d: Deployment): string => `${baseName(d)}-data`;
-  const domainOf = (d: Deployment): string | undefined =>
-    appsDomain && visibility !== "internal" ? `${porterDnsLabel(d.name ?? d.id)}.${appsDomain}` : undefined;
+  const domainOf = (d: Deployment): string | undefined => {
+    const handle = tenantAppHandle();
+    return appsDomain && handle && visibility !== "internal"
+      ? `${porterDnsLabel(appHostLabel(handle, d.name ?? d.id))}.${appsDomain.toLowerCase()}`
+      : undefined;
+  };
   const endpointOf = (body: { host: string; port?: number }): DeployEndpoint =>
     body.port
       ? { host: body.host, port: body.port }
@@ -195,7 +202,9 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
       throw e;
     });
     if (status?.phase === "running") return stored;
-    await store.delete(d.id).catch((e) => swallow("porter-deploy: drop dead body pointer", e));
+    await store
+      .deleteIf(d.id, (cur) => cur.sandboxId === stored.sandboxId)
+      .catch((e) => swallow("porter-deploy: drop dead body pointer", e));
     return null;
   }
 
@@ -209,35 +218,33 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
         await retireBodies(d, true);
         await store.delete(d.id).catch((e) => swallow("porter-deploy: clear stale pointer", e));
         const name = `${baseName(d)}-${randomUUID().slice(0, 5)}`;
-        const sb = await client.sandboxes
-          .create({
-            image,
-            name,
-            command: ["sleep", "infinity"],
-            tags: { [KIND_TAG]: "app", [DEPLOY_TAG]: d.id },
-            env: appEnv(version),
-            volume_mounts: { [DATA_DIR]: volumeId },
-            networking:
-              visibility === "internal"
-                ? [{ port: appPort, internal: true }]
-                : [{ port: appPort, ...(domainOf(d) ? { domains: [{ domain: domainOf(d), visibility }] } : {}) }],
-            ...(opts.ttlSec ? { ttl_seconds: opts.ttlSec } : {}),
-          })
-          .catch((e) => {
-            if (visibility !== "internal" && errMessage(e).includes("sandbox ingress")) {
-              throw new Error(
-                `porter deploy ${d.id}: the cluster refused the app's ${visibility} domain because sandbox ingress is not enabled — turn it on for this cluster (docs/porter.md), then point PORTER_DEPLOY_APPS_DOMAIN's wildcard DNS record at it (${errMessage(e)})`,
-                { cause: e },
-              );
-            }
-            throw e;
-          });
+        const domain = domainOf(d);
+        const sb = await client.sandboxes.create({
+          image,
+          name,
+          command: ["sleep", "infinity"],
+          tags: { [KIND_TAG]: "app", [DEPLOY_TAG]: d.id },
+          env: appEnv(version),
+          volume_mounts: { [DATA_DIR]: volumeId },
+          networking:
+            visibility === "internal"
+              ? [{ port: appPort, internal: true }]
+              : [{ port: appPort, ...(domain ? { domains: [{ domain, visibility }] } : {}) }],
+          ...(opts.ttlSec ? { ttl_seconds: opts.ttlSec } : {}),
+        });
         try {
           await waitPorterRunning(name, sb);
           const address = await addressOf(d, sb);
           await materialize(sb.id, volumeId, version);
           await startApp(d, sb.id, version);
-          await store.put(d.id, { deploymentId: d.id, sandboxId: sb.id, name, ...address, createdAtMs: Date.now() });
+          await store.put(d.id, {
+            deploymentId: d.id,
+            sandboxId: sb.id,
+            name,
+            ...address,
+            ...(domain ? { domain } : {}),
+            createdAtMs: Date.now(),
+          });
           return endpointOf(address);
         } catch (e) {
           await sb.terminate().catch((err) => swallow("porter-deploy: abandon failed body", err));
@@ -249,7 +256,8 @@ export function createPorterDeployProvider(opts: PorterDeployProviderOptions): D
       const cached = resolveCache.get(d.id);
       if (cached) return cached;
       const stored = await liveStored(d);
-      if (!stored) {
+      const domain = domainOf(d);
+      if (!stored || (domain && (stored.domain ?? stored.host) !== domain)) {
         resolveCache.delete(d.id);
         return null;
       }

@@ -1,4 +1,4 @@
-import { parseScopeId, scopeId } from "../types.ts";
+import { parseScopeId } from "../types.ts";
 
 type Params = Readonly<Record<string, string>>;
 
@@ -24,8 +24,6 @@ const scopeParam = (target: (params: Params) => string): ManagerAccess => ({
   orgMeansEveryScope: false,
   target,
 });
-
-const personalScopeOf = scopeParam((p) => scopeId("personal", p.principalId ?? ""));
 
 const rule = (method: string, path: string, access: ManagerAccess): ManagerRule => ({ method, path, access });
 
@@ -78,9 +76,6 @@ export const MANAGER_RULES: readonly ManagerRule[] = [
   rule("GET", "/v1/admin/files/download", requestedScope),
   rule("POST", "/v1/admin/files/upload", requestedScope),
   rule("*", "/v1/admin/deployments/:id/proxy/*", requestedScope),
-  rule("GET", "/v1/admin/users/:principalId", personalScopeOf),
-  rule("PUT", "/v1/admin/users/:principalId/onboarding", personalScopeOf),
-  rule("POST", "/v1/admin/users/:principalId/reset", personalScopeOf),
   rule(
     "GET",
     "/v1/admin/sandboxes/:scopeId",
@@ -93,11 +88,9 @@ export const MANAGER_RULES: readonly ManagerRule[] = [
   ),
 
   rule("GET", "/v1/admin/sessions", everyScope),
-  rule("GET", "/v1/admin/runs", everyScope),
   rule("GET", "/v1/admin/errors", everyScope),
   rule("GET", "/v1/admin/audit", everyScope),
   rule("GET", "/v1/admin/egress", everyScope),
-  rule("GET", "/v1/admin/metrics", everyScope),
   rule("GET", "/v1/admin/deliveries/shadow", everyScope),
 
   rule("GET", "/v1/admin/scopes", narrowed),
@@ -111,9 +104,11 @@ export const MANAGER_RULES: readonly ManagerRule[] = [
   rule("DELETE", "/v1/admin/skills/:id", narrowed),
   rule("PUT", "/v1/admin/crons/:id/runtime", narrowed),
   rule("PUT", "/v1/admin/crons/:id/destination", narrowed),
+  rule("GET", "/v1/admin/users/:principalId", narrowed),
+  rule("PUT", "/v1/admin/users/:principalId/onboarding", narrowed),
+  rule("POST", "/v1/admin/users/:principalId/reset", narrowed),
 
   rule("GET", "/v1/admin/sessions/:id/llm", deny),
-  rule("POST", "/v1/admin/scopes/:scope/auto-flagger/test", deny),
   rule("GET", "/v1/admin/keychain", deny),
   rule("GET", "/v1/admin/security/flags", deny),
   rule("GET", "/v1/admin/slack-mirror", deny),
@@ -127,12 +122,21 @@ export const MANAGER_RULES: readonly ManagerRule[] = [
   rule("POST", "/v1/admin/users/invite", deny),
   rule("POST", "/v1/admin/principal-links", deny),
   rule("DELETE", "/v1/admin/principal-links/:principalId", deny),
+  rule("POST", "/v1/admin/users/:principalId/offboard", deny),
+  rule("POST", "/v1/admin/users/:principalId/reactivate", deny),
+  rule("GET", "/v1/admin/memory-registry", deny),
+  rule("GET", "/v1/admin/memory-registry/brains/:id", deny),
+  rule("PUT", "/v1/admin/memory-registry/brains/:id", deny),
+  rule("DELETE", "/v1/admin/memory-registry/brains/:id", deny),
+  rule("GET", "/v1/admin/memory-registry/bindings/:id", deny),
+  rule("PUT", "/v1/admin/memory-registry/bindings/:id", deny),
+  rule("DELETE", "/v1/admin/memory-registry/bindings/:id", deny),
+  rule("PUT", "/v1/admin/memory-registry/member-brains", deny),
 ];
 
 export const MANAGER_RESOURCES: ReadonlyMap<string, boolean> = new Map([
   ["security-posture", true],
   ["sharing-posture", true],
-  ["auto-flagger", true],
   ["approval-grant-modes", true],
   ["command-policy", true],
   ["command-policy-simulate", true],
@@ -140,9 +144,7 @@ export const MANAGER_RESOURCES: ReadonlyMap<string, boolean> = new Map([
   ["ambient-policy", true],
   ["egress", true],
   ["feature-flags", true],
-  ["unfulfilled-insights", true],
   ["external-slack-participants", true],
-  ["internal-member-overrides", true],
   ["channel-header-pin-default", true],
   ["org-ambient", true],
   ["interactive-fast-mode", true],
@@ -153,15 +155,15 @@ export const MANAGER_RESOURCES: ReadonlyMap<string, boolean> = new Map([
   ["cron-runtime", true],
   ["subagent-runtime", true],
   ["fallback-runtime", true],
-  ["approved-harnesses", true],
   ["webui-models", true],
-  ["people-directory-url", true],
   ["ack-emoji", true],
   ["branding", true],
-  ["browse-model", true],
   ["browse-max-steps", true],
   ["connectors", true],
   ["service-credentials", true],
+  ["spend-limit", true],
+  ["app-edit-runtime", true],
+  ["app-handle", false],
   ["decisions", false],
   ["teams", false],
 ]);

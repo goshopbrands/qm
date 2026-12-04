@@ -1,9 +1,10 @@
 import { createExactSecretValueMasker } from "../../security/secret-masking.ts";
-import { redactSecrets } from "../../harness/redact-secrets.ts";
+import { redactSecrets } from "../../../plugins/chassis/src/redact-secrets.ts";
 import { errMessage } from "../../util/errors.ts";
 import { ErrorCode, type WebAPIPlatformError, type AuthTestResponse } from "@slack/web-api";
 import { slackWebClient } from "../../slack/web-client.ts";
 import { personIds, samePerson } from "../../directory/person.ts";
+import { ACCOUNT_TYPES } from "../../connectors/oauth.ts";
 import { resolverFor } from "./connectors.ts";
 import type { ApiCtx } from "./route.ts";
 
@@ -19,7 +20,7 @@ export async function nativeSlackConfigured(ctx: ApiCtx): Promise<boolean> {
 export async function nativeSlackConnection(ctx: ApiCtx) {
   const principal = ctx.actor!.p;
   for (const id of personIds(principal)) {
-    for (const accountType of ["default", "personal", "company"]) {
+    for (const accountType of ACCOUNT_TYPES) {
       const auth = await ctx.deps.connectorTokens?.connectorDerivedAuth("slack.com", id, accountType);
       if (!auth) continue;
       const call = async (method: string, payload?: Record<string, unknown>, token = auth.accessToken) => {
@@ -35,13 +36,8 @@ export async function nativeSlackConnection(ctx: ApiCtx) {
       };
       const identity = await call("auth.test");
       if (!identity.ok || identity.bot_id || !identity.user_id || !identity.team_id) continue;
-      const members = (await ctx.deps.directory?.list()) ?? [];
-      const member = members.find(
-        (m) =>
-          (m.slackId === identity.user_id || m.principalId === identity.user_id) &&
-          samePerson(m.principalId, principal),
-      );
-      if (!member || member.type !== "internal") continue;
+      const member = await ctx.deps.directory?.getBySlackId(identity.user_id);
+      if (!member || member.type !== "internal" || !samePerson(member.principalId, principal)) continue;
       const installation = await ctx.deps.slackInstallation?.get();
       let teamId = installation?.teamId;
       if (!teamId && ctx.deps.slackEnvBotToken) {

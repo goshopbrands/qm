@@ -8,12 +8,15 @@ import { createDeployStore } from "../src/deploy/deploy-store.ts";
 import { createDeployService } from "../src/deploy/deploy-service.ts";
 import type { DeployProvider } from "../src/deploy/deploy-provider.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
+import { singleProcessDeps } from "./support/single-process.ts";
+import { testDatabaseUrl, testDeployBackings } from "./support/test-database.ts";
 import { scopeId } from "../src/types.ts";
 
 test("mixed deployment providers preserve Git updates, restore, reach, profiles and idle policies", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "provider-selection-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const store = createDeployStore({ git: { repoRoot: join(root, "repos") } });
+  const store = createDeployStore(testDeployBackings({ git: { repoRoot: join(root, "repos") } }));
   const old = await store.create({
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
@@ -51,12 +54,12 @@ test("mixed deployment providers preserve Git updates, restore, reach, profiles 
     },
   };
   const legacy: DeployProvider = {
-    profile: { managedScaleToZero: true, inPlaceReconcile: true, dataDir: "/data" },
+    profile: { managedScaleToZero: true, dataDir: "/data" },
     apply: async () => {
       throw new Error("legacy Git version must reconcile");
     },
-    reconcile: async (_d, _v, input) => {
-      assert.ok(input.gitBundle?.length);
+    reconcile: async (_d, _v, gitBundle) => {
+      assert.ok(gitBundle.length);
       reconciles++;
       return { host: "legacy.flycast", port: 80 };
     },
@@ -69,11 +72,12 @@ test("mixed deployment providers preserve Git updates, restore, reach, profiles 
     },
   };
   const service = createDeployService({
+    ...singleProcessDeps(),
     deployStore: store,
     provider: modern,
     providerFor: (d) => (legacyIds.has(d.id) ? legacy : modern),
     deployDir: join(root, "snapshots"),
-    acl: createAclStore(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
     auditLog: { record() {}, events: async () => [], tail: async () => [] },
   });
   await service.restoreDeployment(old.id);
