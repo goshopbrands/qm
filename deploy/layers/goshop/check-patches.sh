@@ -66,22 +66,6 @@ if grep -q "export function appReporter" <<<"$shared"; then
   review=1
 fi
 
-echo "== Patch 3: the browse seed skill is removed"
-report_touches skills-seed/browse fly/Dockerfile .github/workflows/release-package.yml
-skill="$(git show "$ref:skills-seed/browse/SKILL.md" 2>/dev/null || true)"
-if [ -z "$skill" ]; then
-  echo "  PROBE ERROR: $ref has no skills-seed/browse/SKILL.md — upstream removed or renamed the skill; inspect before deciding"
-  review=1
-elif grep -q "do not pip install" <<<"$skill" && grep -q "/opt/browser-engine/venv" <<<"$skill"; then
-  echo "  still needed: $ref still tells the agent the runtime is already at /opt/browser-engine/venv"
-else
-  echo "  RETIRE CANDIDATE: $ref no longer makes the unconditional pre-baked-runtime claim — check whether it now gates by backend or bootstraps the runtime, and verify on a fresh sprite"
-  review=1
-fi
-if git show "$ref:src/skills/seed.ts" 2>/dev/null | grep -q respectArchived; then
-  echo "  RETIRE OPTION: $ref keeps admin-archived seed skills archived — restoring the directory is safe once production's browse record is confirmed archived"
-fi
-
 echo "== Patch 4: org manager role"
 report_touches src/admin/admin-service.ts src/admin/admin-grant-store.ts src/api/routes/shared.ts \
   src/api/routes/admin src/api/routes/admin.ts src/api/routes/skill-packs.ts src/wiring.ts \

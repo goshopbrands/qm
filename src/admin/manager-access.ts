@@ -1,4 +1,4 @@
-import { parseScopeId, scopeId } from "../types.ts";
+import { parseScopeId } from "../types.ts";
 
 type Params = Readonly<Record<string, string>>;
 
@@ -24,8 +24,6 @@ const scopeParam = (target: (params: Params) => string): ManagerAccess => ({
   orgMeansEveryScope: false,
   target,
 });
-
-const personalScopeOf = scopeParam((p) => scopeId("personal", p.principalId ?? ""));
 
 const rule = (method: string, path: string, access: ManagerAccess): ManagerRule => ({ method, path, access });
 
@@ -78,9 +76,6 @@ export const MANAGER_RULES: readonly ManagerRule[] = [
   rule("GET", "/v1/admin/files/download", requestedScope),
   rule("POST", "/v1/admin/files/upload", requestedScope),
   rule("*", "/v1/admin/deployments/:id/proxy/*", requestedScope),
-  rule("GET", "/v1/admin/users/:principalId", personalScopeOf),
-  rule("PUT", "/v1/admin/users/:principalId/onboarding", personalScopeOf),
-  rule("POST", "/v1/admin/users/:principalId/reset", personalScopeOf),
   rule(
     "GET",
     "/v1/admin/sandboxes/:scopeId",
@@ -109,6 +104,9 @@ export const MANAGER_RULES: readonly ManagerRule[] = [
   rule("DELETE", "/v1/admin/skills/:id", narrowed),
   rule("PUT", "/v1/admin/crons/:id/runtime", narrowed),
   rule("PUT", "/v1/admin/crons/:id/destination", narrowed),
+  rule("GET", "/v1/admin/users/:principalId", narrowed),
+  rule("PUT", "/v1/admin/users/:principalId/onboarding", narrowed),
+  rule("POST", "/v1/admin/users/:principalId/reset", narrowed),
 
   rule("GET", "/v1/admin/sessions/:id/llm", deny),
   rule("GET", "/v1/admin/keychain", deny),

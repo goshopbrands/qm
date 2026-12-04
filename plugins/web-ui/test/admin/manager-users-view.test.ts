@@ -51,7 +51,7 @@ test("an org admin can make a member a manager, and revoke a manager while only 
   page.close();
 });
 
-test("a manager's user page has no impersonation link and stays clean when the keychain is refused", async () => {
+test("a manager's user page has no impersonation or offboarding controls and stays clean when the keychain is refused", async () => {
   const page = await mountPage(
     "/settings/user?user=mgr-mia",
     {
@@ -64,5 +64,6 @@ test("a manager's user page has no impersonation link and stays clean when the k
   assert.ok(!page.host.textContent!.includes("limited to org admins"));
   assert.ok(!page.host.textContent!.includes("Open web UI as this person"));
   assert.ok(!page.host.textContent!.includes("Credentials ("));
+  assert.ok(!page.host.textContent!.includes("Offboarding"));
   page.close();
 });

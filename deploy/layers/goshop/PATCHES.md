@@ -143,111 +143,19 @@ that provider.
 4. When the list is empty, take upstream's versions of the files above, delete the
    legacy-only files, and remove this section.
 
-## Patch 3: the browse seed skill is removed
+## Patch 3: retired
 
-**Status:** active since 2026-09-22.
+The deletion of `skills-seed/browse` was retired on 2026-12-04 in the v0.1.19 sync. Upstream's
+skill now installs its runtime on computers that lack it (`skills-seed/browse/install-runtime.sh`),
+which was the problem the deletion worked around on the sprites backend, and v0.1.19's
+`fly/Dockerfile` copies that script, so the deletion broke the sandbox image build.
 
-**Problem.** Upstream's `browse` seed skill tells the agent the browser runtime is already
-on its computer — "The runtime is already on your computer at `/opt/browser-engine/venv` —
-do not pip install." That is true only on the `aws` and `local` sandbox backends, which boot
-the `qm-sandbox-base` image that `fly/Dockerfile` builds with `INSTALL_BROWSER_ENGINE=1`.
-This deployment runs `SANDBOX_BACKEND=sprites`. Sprites is a managed microVM service that
-boots its own stock Ubuntu rootfs; the Sprites API takes no image (`createSprite` accepts
-only `ramMB`, `cpus`, `region`, `storageGB`), so `/opt/browser-engine` cannot exist there and
-never will under this backend. The same holds for `smolmachines`, `e2b`, and `modal`. Core
-installs every directory under `skills-seed/` for every org regardless of backend, so the
-agent advertises browsing, accepts the task, creates and bills a real Kernel browser, and
-only then dies on `ModuleNotFoundError: browser_use`.
-
-A deployment-layer skill cannot override a live seed skill: a layer skill whose name
-collides with a published non-layer skill makes the whole layer PUT fail
-(`src/deployment/deployment-layer-store.ts`, `deployment layer skill "…" collides with an
-existing non-layer skill`), which would take down every layer tool and connector, not just
-browse. Archiving the seed record first does clear that collision — `foreignSkillCollision`
-skips archived skills — but it does not help, because `src/skills/seed.ts` re-reviews and
-re-publishes an archived seed skill on the next core boot, leaving two published `browse`
-skills and breaking the layer again. Deleting the seed directory is the only durable
-fork-local gate.
-
-That changed in v0.1.15: `installSeedSkills` now skips a seed record an admin archived
-("Keep admin-archived catalog skills archived across restarts"; `respectArchived` in
-`src/skills/seed.ts`), so an admin archive holds across deploys on its own. That opens a
-retirement path that does not wait for upstream to fix the skill text: confirm production's
-org-scoped `browse` record is archived, restore the directory, deploy, and confirm the record is
-still archived after core boots. The archive lives in the database, so a fresh database would
-install `browse` published. The v0.1.15 sync kept the deletion because it could not confirm the
-production record's state.
-
-v0.1.19 also rewrote the skill to install its runtime on demand (`skills-seed/browse/install-runtime.sh`),
-so `check-patches.sh` reports a retire candidate. The v0.1.19 sync kept the deletion, because
-retirement step 2 needs a run on a fresh sprite, which is left to its own change.
-
-**Change.** `skills-seed/browse/` is deleted. Nothing else is touched, to keep the core diff
-to a single directory and the retirement to a single `git checkout`.
-
-Core's browse support stays in place without a skill to use it: the orchestrator still injects
-`BROWSE_LAB_MAX_STEPS`, `BROWSE_LAB_MODEL`, and `BROWSE_LAB_MODEL_PROVIDER` into sandboxes, and
-on all-internal turns also `BROWSE_LAB_BASE_URL` and a `BROWSE_LAB_MODEL_TOKEN` for
-`/v1/browser-model/chat/completions`; the admin model settings still offer a browse model.
-None of these resolves a skill, so none errors.
-
-Two references to the skill are knowingly left dangling, because removing them would mean
-patching 55 more core files and taking a merge conflict on each at every upstream sync:
-
-- `skills-seed/popular-web-designs/templates/*.md` (54 files) each end with "Verify visual
-  accuracy with `browse` after generating." These ride into the sandbox as skill assets, so
-  an agent rendering a template is pointed at a skill it will not find. The risk is that it
-  hunts for the skill, or installs `browser-use` by hand — the very thing this patch exists
-  to prevent.
-- `plugins/web-ui/src/admin/settings-credentials.ts` still describes the service-credential delivery
-  picker's browser-provider key as being "for the browse skill".
-
-If the template line proves to cause real confusion, remove it in a follow-up patch rather
-than folding it into this one.
-
-**One-time operator step.** Deleting the directory stops future installs but does not archive
-the record already published in Postgres — the seed installer only ever upserts. Archive the
-existing org-scoped `browse` skill once, from the admin Skills tab. It stays archived,
-because with the seed directory gone nothing re-publishes it.
-
-**Files.** `skills-seed/browse/` (deleted).
-
-**Deployment settings it relies on.** Deploy core with `qm up --build-from=<this checkout>`.
-The deletion only reaches a deployment through `deploy/core/Dockerfile`'s
-`COPY skills-seed ./skills-seed`; a plain `qm up` pulls the upstream image, which still ships
-`skills-seed/browse`. Since v0.1.15 that boot leaves the archived record archived, but a fresh
-database, or a record that was deleted rather than archived, gets `browse` published.
-
-**Retirement signal.** `check-patches.sh` reads upstream's `skills-seed/browse/SKILL.md` and
-reports a retire candidate when the unconditional pre-baked-runtime claim is gone — that is,
-when upstream has either gated the skill by backend or pointed it at a bootstrap that
-installs the runtime on imageless machines. It also lists upstream commits touching the skill
-and `fly/Dockerfile`, and reports the archive-based retire option while upstream's seed installer
-respects admin archives.
-
-**Retirement steps.**
-
-1. Restore upstream's `skills-seed/browse/` (`git checkout <ref> -- skills-seed/browse`).
-2. Boot a fresh sprite and confirm the runner reaches
-   `{"outcome":"done","answer":"…"}` against `https://example.com` — upstream's fix has to
-   work on an imageless backend, not just compile.
-3. Un-archive the `browse` skill in the admin Skills tab.
-4. Remove this section.
-
-**Merge conflicts.** Because this patch deletes a core directory, any upstream edit to a file
-under `skills-seed/browse/` arrives as a modify/delete conflict (`deleted by us`). Keep the
-deletion — `git rm -r skills-seed/browse` — unless `check-patches.sh` reports a retire
-candidate. This is the one place where the `update-qm` skill's usual "resolve core conflicts
-in upstream's favour" rule does not apply.
-
-**If browse is wanted back before upstream fixes it.** The bootstrap belongs in a layer
-_tool_, not a layer skill: `install.files` converge by content hash on every provision and
-reach imageless machines, and tools do not collide with seed skill names. That needs this
-deployment's `sandbox/` directory (absent today, so `up` currently skips layer sync
-entirely), plus confirmation that the stock sprite image has `python3-venv` and that
-`pypi.org` and `files.pythonhosted.org` pass the egress proxy. For the skill text, a layer skill
-named `browse` can now replace the seed: once the seed record is archived,
-`foreignSkillCollision` skips it and the seed installer leaves it archived.
+Restoring the directory changes nothing in production on its own. Production's only `browse`
+record (org scope, created by `system:skills-seed`) was confirmed archived on 2026-12-04, and the
+seed installer leaves an archived record of its own archived across boots (`respectArchived` in
+`src/skills/seed.ts`). To turn browse on, run it on a fresh sprite first and confirm the runner
+reaches `{"outcome":"done","answer":"…"}` against `https://example.com`, including the runtime
+install through the egress proxy, then un-archive the skill in the admin Skills page.
 
 ## Patch 4: org manager role
 
@@ -320,6 +228,12 @@ revisit:
 - Allowed: the `spend-limit` and `app-edit-runtime` resources, like Spend and the other runtime
   settings.
 
+Since v0.1.19 the user detail, onboarding, and reset routes accept a user ID as well as a
+principal, so they are `narrowed`: each handler resolves the person first and then checks that the
+manager can read that person's personal scope (`readableAdminUser` in
+`src/api/routes/admin/users.ts`). A manager's user page hides the offboarding card, since
+offboarding is denied.
+
 A memory brain's secret link treats a manager as a member: `adminStanding` reports `admin` only
 for `org_admin`, so a manager can set the secret only of a brain they own, and only while member
 brains are on. Upstream removed the runs and metrics pages, the auto-flagger test route, and
@@ -354,7 +268,8 @@ portal's check.
 `src/admin/admin-service.ts`, `src/api/routes/shared.ts` (`authorizeAdmin`, `adminStanding`),
 `src/api/routes/admin/common.ts`, `src/api/routes/admin/scope-config.ts`,
 `src/api/routes/admin/memory.ts`, `src/api/routes/admin/files.ts`,
-`src/api/routes/admin/artifacts.ts`, `src/api/routes/admin/users.ts`,
+`src/api/routes/admin/artifacts.ts`, `src/api/routes/admin/users.ts` (user routes checked
+against the resolved person),
 `src/api/routes/admin/sessions.ts` (no raw model requests for managers),
 `src/api/routes/skill-packs.ts` (readable import targets; pack source changes by its creator
 only), `src/api/app-sessions.ts` (promotion from readable scopes),
@@ -371,7 +286,8 @@ non-admin identity), `src/wiring.ts` (`canUseSandboxScope` bypass is org admin o
 `plugins/web-ui/src/settings.ts` (`fullAdmin` from the whoami permissions),
 `plugins/web-ui/src/admin/users.ts` (Make manager; Revoke removes both roles; no role,
 impersonation, or teammate invite controls for managers), `plugins/web-ui/src/admin/user-detail.ts`
-(the keychain card is hidden when refused; no impersonation link for managers), and tests
+(the keychain card is hidden when refused; no impersonation link or offboarding card for
+managers), and tests
 `test/admin-manager-role.test.ts`, `test/memory-brain-secret-drop.test.ts` (a manager cannot set
 a brain's secret), `plugins/portal/test/router.test.ts`,
 `plugins/portal/test/admin-login-role.test.ts`, and `plugins/portal/test/api-cors.test.ts` and

@@ -552,6 +552,10 @@ test("a manager reads conversations only in spaces they belong to or that are pu
       assert.equal((await s.asManager("GET", `/v1/admin/${path}?scope=${q(ORG)}`)).status, 403, `${path} org-wide`);
     }
     assert.equal((await s.asManager("GET", `/v1/admin/users/${OTHER}`)).status, 403);
+    await s.built.admin.users.record({ id: OTHER, source: "admin", at: Date.now() });
+    const userId = async (who: string) => (await s.built.admin.users.get(who))!.id;
+    assert.equal((await s.asManager("GET", `/v1/admin/users/${await userId(OTHER)}`)).status, 403);
+    assert.equal((await s.asManager("GET", `/v1/admin/users/${await userId(MANAGER)}`)).status, 200);
     assert.equal((await s.asManager("POST", `/v1/admin/users/${OTHER}/reset`)).status, 403);
     assert.equal(
       (await s.asManager("PUT", `/v1/admin/users/${OTHER}/onboarding`, { status: "completed" })).status,

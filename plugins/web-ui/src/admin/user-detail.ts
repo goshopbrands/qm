@@ -187,7 +187,7 @@ export async function detail(page: AdminPage) {
             </button>
             <p class="hint">${resetHint}</p>`,
         )}
-        ${offboarding()}`,
+        ${page.fullAdmin ? offboarding() : ""}`,
       d.displayName || principal,
       [d.user?.kind === "app" ? "app" : "", d.admin?.isAdmin ? labelRole(d.admin.role) : "member", d.scopeId]
         .filter(Boolean)

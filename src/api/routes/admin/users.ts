@@ -14,7 +14,8 @@ import { errMessage } from "../../../util/errors.ts";
 import { normalizeInboundExpiresAt } from "../../expiry.ts";
 import { detectOnboardingStatus, setOnboardingStatus, type OnboardingStatus } from "../../../onboarding/onboarding.ts";
 import { sendJson } from "../../http.ts";
-import { audit, authorizeAdmin, isObj, orgScope } from "../shared.ts";
+import { adminScopeReader, audit, authorizeAdmin, isObj, orgScope } from "../shared.ts";
+import { MANAGER_SCOPE_REFUSED } from "../../../admin/manager-access.ts";
 import { tenantOf, type ApiCtx } from "../route.ts";
 import { personNamer } from "./common.ts";
 import { trimTrailingSlashes } from "../../../util/text.ts";
@@ -399,12 +400,24 @@ export async function resolveAdminUser(deps: ApiCtx["deps"], requested: string) 
   return { member, user, principalId: member?.principalId ?? user?.principalId ?? personKey(requested) };
 }
 
+async function readableAdminUser(ctx: ApiCtx, actor: { id: string }) {
+  const resolved = await resolveAdminUser(ctx.deps, ctx.params.principalId!);
+  const canRead = await adminScopeReader(ctx, actor);
+  if (canRead && !(await canRead(makeScopeId("personal", resolved.principalId)))) {
+    sendJson(ctx.res, 403, { error: "forbidden", message: MANAGER_SCOPE_REFUSED });
+    return null;
+  }
+  return resolved;
+}
+
 export async function getUserDetail(ctx: ApiCtx): Promise<void> {
-  const { res, deps, params } = ctx;
+  const { res, deps } = ctx;
   const org = orgScope(deps);
   const actor = await authorizeAdmin(ctx, org);
   if (!actor) return;
-  const { member, user, principalId } = await resolveAdminUser(deps, params.principalId!);
+  const resolved = await readableAdminUser(ctx, actor);
+  if (!resolved) return;
+  const { member, user, principalId } = resolved;
   const personal = makeScopeId("personal", principalId);
   audit(ctx, { principalId: actor.id, action: "user.read", resource: principalId, scopeLabel: org });
 
@@ -465,11 +478,13 @@ export async function stopImpersonation(ctx: ApiCtx): Promise<void> {
 const ONBOARDING_STATUSES = new Set<OnboardingStatus>(["not_started", "pending", "completed", "dismissed"]);
 
 export async function setUserOnboarding(ctx: ApiCtx): Promise<void> {
-  const { res, deps, body, params } = ctx;
+  const { res, deps, body } = ctx;
   const actor = await authorizeAdmin(ctx, orgScope(deps));
   if (!actor) return;
   if (!deps.memory) return sendJson(res, 404, { error: "not_found" });
-  const { principalId } = await resolveAdminUser(deps, params.principalId!);
+  const resolved = await readableAdminUser(ctx, actor);
+  if (!resolved) return;
+  const { principalId } = resolved;
   const status = (body as { status?: unknown }).status;
   if (typeof status !== "string" || !ONBOARDING_STATUSES.has(status as OnboardingStatus)) {
     return sendJson(res, 400, {
@@ -493,11 +508,13 @@ export async function setUserOnboarding(ctx: ApiCtx): Promise<void> {
 }
 
 export async function resetUserToBrandNew(ctx: ApiCtx): Promise<void> {
-  const { res, deps, params } = ctx;
+  const { res, deps } = ctx;
   const actor = await authorizeAdmin(ctx, orgScope(deps));
   if (!actor) return;
   if (!deps.memory) return sendJson(res, 404, { error: "not_found" });
-  const { principalId } = await resolveAdminUser(deps, params.principalId!);
+  const resolved = await readableAdminUser(ctx, actor);
+  if (!resolved) return;
+  const { principalId } = resolved;
   const personal = makeScopeId("personal", principalId);
   const today = new Date().toISOString().slice(0, 10);
   await setOnboardingStatus(deps.memory, personal, "not_started", today, { actorId: actor.id, context: "admin" });
