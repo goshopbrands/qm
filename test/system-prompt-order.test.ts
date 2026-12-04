@@ -1641,9 +1641,8 @@ test("a shared thread keeps one byte-identical system prompt until compaction; c
     purpose: "publish packages",
   });
   const admin = {
-    adminStatusOf: async (_tenant: Parameters<AdminService["adminStatusOf"]>[0], p: Principal) => ({
-      isAdmin: p.id === actor.id,
-    }),
+    adminStatusOf: async (_tenant: Parameters<AdminService["adminStatusOf"]>[0], p: Principal) =>
+      p.id === actor.id ? { isAdmin: true, role: "org_admin" } : { isAdmin: false },
     listGrants: async (tenant: Parameters<AdminService["listGrants"]>[0]) => {
       assert.ok(tenant);
       return [{ principalId: actor.id, role: "org_admin", scopeId: scopeId("org", ORG) }];

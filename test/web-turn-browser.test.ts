@@ -81,7 +81,8 @@ const app = {
 
 const portalSession: NonNullable<ServerDeps["portalSession"]> = { ...browserSessionDeps.portalSession };
 const admin = {
-  adminStatusOf: async (_tenant: unknown, { id }: { id: string }) => ({ isAdmin: id.startsWith("admin-") }),
+  adminStatusOf: async (_tenant: unknown, { id }: { id: string }) =>
+    id.startsWith("admin-") ? { isAdmin: true, role: "org_admin" } : { isAdmin: false },
 };
 
 async function serve(deps: Partial<ServerDeps> = {}, t?: TestContext): Promise<string> {

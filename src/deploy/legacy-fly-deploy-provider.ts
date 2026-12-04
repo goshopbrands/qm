@@ -36,7 +36,7 @@ export interface FlyVolume {
   region?: string;
 }
 
-export interface FlyExitEvent {
+interface FlyExitEvent {
   exit_code?: number;
   oom_killed?: boolean;
   requested_stop?: boolean;

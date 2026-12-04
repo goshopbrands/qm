@@ -87,7 +87,10 @@ async function call(
         loops.map((loop) => loop.owner === actor || managesScope),
       samePerson: async (a: string, b: string) => a === b,
     },
-    deps: { loops: deps, admin: { adminStatusOf: async () => ({ isAdmin }) } },
+    deps: {
+      loops: deps,
+      admin: { adminStatusOf: async () => (isAdmin ? { isAdmin, role: "org_admin" } : { isAdmin }) },
+    },
   } as unknown as ApiCtx;
   await found.route.handle(ctx);
   return out;

@@ -25,7 +25,10 @@ async function serve(deps: Partial<ServerDeps>): Promise<string> {
       signingSecret: "voice-route-signing-secret-0123456789",
       replayDedupe: { claim: async () => true },
       ...browserSessionDeps,
-      admin: { adminStatusOf: async (_tenant: unknown, { id }: { id: string }) => ({ isAdmin: id === "admin" }) },
+      admin: {
+        adminStatusOf: async (_tenant: unknown, { id }: { id: string }) =>
+          id === "admin" ? { isAdmin: true, role: "org_admin" } : { isAdmin: false },
+      },
       ...deps,
     } as ServerDeps,
   );

@@ -52,7 +52,8 @@ const testRoutes: Route[] = [
 (apiRoutes as Route[]).push(...testRoutes);
 
 const admin = {
-  adminStatusOf: async (_tenant: unknown, { id }: { id: string }) => ({ isAdmin: id.startsWith("admin-") }),
+  adminStatusOf: async (_tenant: unknown, { id }: { id: string }) =>
+    id.startsWith("admin-") ? { isAdmin: true, role: "org_admin" } : { isAdmin: false },
 } as unknown as AdminService;
 
 const errorOf = async (r: Response) => (await r.json()) as { error: string; message: string };
