@@ -1,4 +1,4 @@
-import { createMemoryEventBus, type EventBus } from "../util/event-bus.ts";
+import type { EventBus } from "../util/event-bus.ts";
 
 type SessionState = "working" | "awaiting_approval" | "idle" | "metadata" | "ui";
 
@@ -7,6 +7,7 @@ export type UiSignal =
   | { kind: "observe"; callId: string; selector?: string; css?: boolean; screenshot?: boolean; preview?: boolean };
 
 export interface SessionStateEvent {
+  tenantId?: string;
   threadRef: string;
   sessionId?: string;
   participants?: string[];
@@ -17,7 +18,3 @@ export interface SessionStateEvent {
 }
 
 export type SessionStateBus = EventBus<SessionStateEvent>;
-
-export function createMemorySessionStateBus(): SessionStateBus {
-  return createMemoryEventBus<SessionStateEvent>("session-state");
-}

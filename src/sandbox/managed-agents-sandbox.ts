@@ -1,15 +1,11 @@
 import { cleanupFailedProvision } from "./sandbox.ts";
 import { randomUUID } from "node:crypto";
-import type { WorkspaceLayer } from "../types.ts";
-import type { WorkspaceStore } from "../workspace/workspace-store.ts";
 import type { DurableMap } from "../persistence/durable-map.ts";
-import { createMemoryMap } from "../persistence/durable-map.ts";
 import { createKeyedQueue } from "../util/async.ts";
 import { swallowAs, errMessage } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
-import { nonInteractiveShellPrefix, DROPPED_PROXY_ENV, forceThroughProxyEnv } from "./sandbox-env.ts";
+import { nonInteractiveShellPrefix, DROPPED_PROXY_ENV } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
-import { materializeRoLayers } from "./ro-layers.ts";
 import { createLayerToolInstaller } from "./layer-tool-install.ts";
 import type { LayerInstallFile } from "../deployment/load-layer.ts";
 import {
@@ -35,11 +31,13 @@ import {
   type ManagedAgentsSession,
 } from "./managed-agents-client.ts";
 import {
+  attemptSnapshot,
   createHomeSnapshotOps,
-  createMemorySnapshotStore,
   HOME_SNAPSHOT_PRUNE,
+  isJobComputerScope,
   snapshotDue,
   type HomeSnapshotStore,
+  type SnapshotBookkeeping,
 } from "./home-snapshot.ts";
 import type {
   AgentComputerProfile,
@@ -56,8 +54,6 @@ const WORKSPACE_ROOT = "/workspace";
 const HOME_DIR = `${WORKSPACE_ROOT}/home`;
 const TRANSFER_RELAY_BASENAME = ".qm-transfer.";
 const WORKSPACE_BASENAME = "workspace";
-const RO_LAYERS_TAR = ".ro-layers.tar";
-const RO_LAYERS_MANIFEST = ".ro-layers.manifest";
 const HOME_TAR = `${HOME_DIR}/.qm-home.tar`;
 
 const SNAPSHOT_PRUNE = HOME_SNAPSHOT_PRUNE;
@@ -70,14 +66,12 @@ function transfersDirectly(absPath: string): boolean {
   return (absPath === WORKSPACE_ROOT || absPath.startsWith(`${WORKSPACE_ROOT}/`)) && !hasParentPathSegment(absPath);
 }
 
-export interface StoredManagedAgentsSandbox {
+export interface StoredManagedAgentsSandbox extends SnapshotBookkeeping {
   sessionId: string;
   sandboxId: string;
   preservationState?: "running" | "paused" | "pause_failed";
   preservationError?: string;
   createdAtMs: number;
-  lastSnapshotMs?: number;
-  homeDirty?: boolean;
   checkpointId?: string;
   checkpointAtMs?: number;
   checkpointError?: string;
@@ -89,26 +83,25 @@ export interface ManagedAgentsSandboxOptions extends BlobStagingOptions {
   namePrefix?: string;
   defaultTimeoutSec?: number;
   snapshotIntervalMs?: number;
-  egressProxyUrl?: string;
   extraTools?: string[];
   credentialPaths?: CredentialPathSpec[];
   layerToolFiles?: () => readonly LayerInstallFile[];
-  store?: DurableMap<StoredManagedAgentsSandbox>;
+  store: DurableMap<StoredManagedAgentsSandbox>;
   snapshots?: HomeSnapshotStore;
   onError?: (e: { category: string; code: string; message: string; scopeLabel?: string }) => void;
 }
 
-export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: ManagedAgentsSandboxOptions): Sandbox {
+export function createManagedAgentsSandbox(opts: ManagedAgentsSandboxOptions): Sandbox {
   const client = opts.client;
   const prefix = opts.namePrefix ?? "qm";
   const defaultTimeoutSec = opts.defaultTimeoutSec ?? 600;
   const snapshotIntervalMs = opts.snapshotIntervalMs ?? DEFAULT_SNAPSHOT_INTERVAL_MS;
   const workspaceDir = `${HOME_DIR}/${WORKSPACE_BASENAME}`;
-  const store = opts.store ?? createMemoryMap<StoredManagedAgentsSandbox>();
-  const snapshots = opts.snapshots ?? createMemorySnapshotStore();
+  const store = opts.store;
   const provisionQueue = createKeyedQueue<string>();
 
   const sessionByName = new Map<string, ManagedAgentsSession>();
+  const pauseFailed = new Set<string>();
   const scopeByName = new Map<string, string>();
   const scratchKeyByName = new Map<string, string>();
   const activeScratch = new Map<string, number>();
@@ -117,20 +110,26 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
     opts.onError?.({ category, code, message, ...(scopeLabel ? { scopeLabel } : {}) });
   };
 
-  const homeSnapshots = createHomeSnapshotOps<ManagedAgentsSession>({
-    label: "do-managed-agents",
-    homeDir: HOME_DIR,
-    homeTarPath: HOME_TAR,
-    prunePaths: [...SNAPSHOT_PRUNE, ...ephemeralCredLinkPaths(opts.credentialPaths ?? []).map(({ rel }) => `./${rel}`)],
-    store: snapshots,
-    io: {
-      runCommand: (session, script, timeoutMs) => session.runCommand(script, { timeoutMs }),
-      readFileBytes: (session, abs) => session.readFileBytes(abs),
-      writeFileBytes: (session, abs, data) => session.writeFileBytes(abs, data),
-    },
-  });
+  const homeSnapshots = opts.snapshots
+    ? createHomeSnapshotOps<ManagedAgentsSession>({
+        label: "do-managed-agents",
+        homeDir: HOME_DIR,
+        homeTarPath: HOME_TAR,
+        prunePaths: [
+          ...SNAPSHOT_PRUNE,
+          ...ephemeralCredLinkPaths(opts.credentialPaths ?? []).map(({ rel }) => `./${rel}`),
+        ],
+        store: opts.snapshots,
+        io: {
+          runCommand: (session, script, timeoutMs) => session.runCommand(script, { timeoutMs }),
+          readFileBytes: (session, abs) => session.readFileBytes(abs),
+          writeFileBytes: (session, abs, data) => session.writeFileBytes(abs, data),
+        },
+      })
+    : undefined;
 
   async function snapshotHome(scope: string, session: ManagedAgentsSession): Promise<void> {
+    if (!homeSnapshots) return;
     await homeSnapshots.snapshotHome(scope, session);
     await store.merge(scope, { lastSnapshotMs: Date.now(), homeDirty: false });
   }
@@ -159,9 +158,15 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
   }
 
   async function captureCheckpoint(scope: string, session: ManagedAgentsSession): Promise<void> {
+    if (isJobComputerScope(scope)) return;
     const stored = await store.get(scope);
     const previous = stored?.checkpointId;
-    const captured = await session.createCheckpoint(CHECKPOINT_LABEL);
+    const captured = await session.createCheckpoint(CHECKPOINT_LABEL).catch(async (e: unknown) => {
+      await store
+        .merge(scope, { checkpointError: errMessage(e) })
+        .catch(swallowAs("managed-agents-sandbox: record checkpoint error", undefined));
+      throw e;
+    });
     const pending = stored?.pendingCheckpointDeletes ?? [];
     const queued =
       previous && previous !== captured.checkpointId && !pending.includes(previous) ? [...pending, previous] : pending;
@@ -169,13 +174,14 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
       checkpointId: captured.checkpointId,
       checkpointAtMs: captured.createdAtMs ?? Date.now(),
       checkpointError: undefined,
+      lastSnapshotMs: Date.now(),
       pendingCheckpointDeletes: queued,
     });
     if (previous && previous !== captured.checkpointId) await forgetCheckpoint(scope, session, previous);
   }
 
-  const hydrateHome = (scope: string, session: ManagedAgentsSession): Promise<boolean> =>
-    homeSnapshots.hydrateHome(scope, session);
+  const hydrateHome = async (scope: string, session: ManagedAgentsSession): Promise<boolean> =>
+    homeSnapshots ? homeSnapshots.hydrateHome(scope, session) : false;
 
   const recordSession = (scope: string, session: ManagedAgentsSession, createdAtMs: number): Promise<void> =>
     store.put(scope, {
@@ -191,21 +197,25 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
     onStatus?: (text: string) => void,
   ): Promise<{ session: ManagedAgentsSession; coldStart: boolean }> {
     return provisionQueue(scope, async () => {
-      const cached = sessionByName.get(name);
-      if (cached) return { session: cached, coldStart: false };
-
-      const adopt = (session: ManagedAgentsSession): { session: ManagedAgentsSession; coldStart: boolean } => {
+      const adopt = async (session: ManagedAgentsSession) => {
+        await store.merge(scope, {
+          sandboxId: session.sandboxId,
+          preservationState: "running",
+          preservationError: undefined,
+        });
         sessionByName.set(name, session);
         return { session, coldStart: false };
       };
+
+      const cached = sessionByName.get(name);
+      if (cached) return pauseFailed.delete(name) ? adopt(cached) : { session: cached, coldStart: false };
 
       const stored = await store.get(scope);
       if (stored) {
         try {
           onStatus?.("Resuming the sandbox…");
           const session = await client.connect(stored.sessionId);
-          await store.merge(scope, { preservationState: "running", sandboxId: session.sandboxId });
-          return adopt(session);
+          return await adopt(session);
         } catch (err) {
           if (!(err instanceof ManagedAgentsSandboxGoneError)) throw err;
         }
@@ -215,7 +225,7 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
         try {
           const session = await client.connect(summary.sessionId);
           await recordSession(scope, session, Date.now());
-          return adopt(session);
+          return await adopt(session);
         } catch (err) {
           if (!(err instanceof ManagedAgentsSandboxGoneError)) throw err;
         }
@@ -304,7 +314,7 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
     writablePersistence: client.nativePause ? "provider_managed" : "snapshot_to_workspace",
     processSessions: true,
     parksOnTeardown: true,
-    egressEnforcement: opts.egressProxyUrl ? "domain" : "none",
+    egressEnforcement: "none",
     spec: {
       os: "Linux — DigitalOcean Managed Agents Firecracker microVM (provider pause preserves state; publish durable work to git or Files)",
       runtimes: ["Node", "Python 3"],
@@ -407,10 +417,8 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
     ...execFileOps,
     ...blobStaging,
 
-    async provision(layers: WorkspaceLayer[], provOpts?: ProvisionOptions): Promise<SandboxHandle> {
+    async provision(scope: string, provOpts?: ProvisionOptions): Promise<SandboxHandle> {
       const scratch = provOpts?.scratch;
-      const writable = layers.find((l) => l.mode === "rw") ?? layers[0];
-      const scope = writable?.scopeId ?? "default";
       let name: string;
       let coldStart: boolean;
       if (scratch) {
@@ -421,14 +429,7 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
         ({ coldStart } = await ensureSession(scope, name, provOpts?.onStatus));
       }
 
-      const forceEgress = !!opts.egressProxyUrl && !!provOpts?.egressToken;
-      const turnEnv = Object.fromEntries(
-        Object.entries(provOpts?.env ?? {}).filter(([k]) => !DROPPED_PROXY_ENV.has(k)),
-      );
-      const env = {
-        ...turnEnv,
-        ...(forceEgress ? forceThroughProxyEnv(opts.egressProxyUrl!, provOpts!.egressToken!) : {}),
-      };
+      const env = Object.fromEntries(Object.entries(provOpts?.env ?? {}).filter(([k]) => !DROPPED_PROXY_ENV.has(k)));
       const handle: SandboxHandle = {
         id: name,
         rootDir: workspaceDir,
@@ -444,17 +445,6 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
         if (prep.code !== 0)
           throw new Error(`do-managed-agents provision prep failed: ${(prep.stderr || prep.stdout).slice(0, 200)}`);
 
-        await materializeRoLayers(
-          workspace,
-          layers,
-          handle,
-          {
-            readFile: (h, rel) => sandbox.readFile(h, rel),
-            writeFileBytes: (h, rel, data) => sandbox.writeFileBytes(h, rel, data),
-            exec: (script, t) => execRaw(name, script, t),
-          },
-          { manifest: RO_LAYERS_MANIFEST, tar: RO_LAYERS_TAR, label: "do-managed-agents" },
-        );
         await installLayerTools?.({
           exec: (script, t) => execRaw(name, script, t),
           writeAbs: (abs, data) => writeAbsBytes(name, abs, data),
@@ -507,12 +497,16 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
 
     exportFiles: execExport.exportFiles,
 
-    async persistHomeSnapshot(scopeId: string): Promise<void> {
-      const name = sandboxScopeName(prefix, scopeId);
-      scopeByName.set(name, scopeId);
-      const { session } = await ensureSession(scopeId, name);
-      await snapshotHome(scopeId, session);
-    },
+    ...(homeSnapshots
+      ? {
+          async persistHomeSnapshot(scopeId: string): Promise<void> {
+            const name = sandboxScopeName(prefix, scopeId);
+            scopeByName.set(name, scopeId);
+            const { session } = await ensureSession(scopeId, name);
+            await snapshotHome(scopeId, session);
+          },
+        }
+      : {}),
 
     async restartComputer(scopeId: string): Promise<void> {
       const name = sandboxScopeName(prefix, scopeId);
@@ -520,6 +514,28 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
       return provisionQueue(scopeId, async () => {
         const stored = await store.get(scopeId);
         if (!stored?.sessionId) throw new Error("do-managed-agents restart: no sandbox provisioned yet");
+        if (homeSnapshots) {
+          let session = sessionByName.get(name);
+          if (!session) {
+            try {
+              session = await client.connect(stored.sessionId);
+            } catch (e) {
+              if (!(e instanceof ManagedAgentsSandboxGoneError)) throw e;
+            }
+          }
+          if (session) {
+            await snapshotHome(scopeId, session);
+            await session.kill();
+          }
+          sessionByName.delete(name);
+          await store.merge(scopeId, {
+            checkpointId: undefined,
+            checkpointAtMs: undefined,
+            checkpointError: undefined,
+            preservationError: undefined,
+          });
+          return;
+        }
         const checkpointId = stored.checkpointId;
         if (!checkpointId) throw new Error("do-managed-agents restart: no checkpoint to restore");
         const cached = sessionByName.get(name);
@@ -573,11 +589,7 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
             recovery: { ...recovery, state: "paused" },
           };
         scopeByName.set(name, scopeId);
-        let session = sessionByName.get(name);
-        if (!session) {
-          session = await client.connect(stored.sessionId);
-          sessionByName.set(name, session);
-        }
+        const session = sessionByName.get(name) ?? (await client.connect(stored.sessionId));
         const r = await session.runCommand("echo responsive", { timeoutMs: 30_000 });
         return {
           machine,
@@ -628,28 +640,27 @@ export function createManagedAgentsSandbox(workspace: WorkspaceStore, opts: Mana
     const stored = await store.get(scope);
     if (!tdOpts?.homeUnchanged) await store.merge(scope, { homeDirty: true });
     await retryPendingCheckpointDeletes(scope, session);
-    const homeDirty = stored?.homeDirty;
-    if (snapshotDue({ lastSnapshotMs: stored?.checkpointAtMs, homeDirty }, tdOpts, snapshotIntervalMs)) {
-      try {
-        await captureCheckpoint(scope, session);
-      } catch (e) {
-        await store.merge(scope, { checkpointError: errMessage(e) });
-        reportError("sandbox_snapshot", "checkpoint_failed", errMessage(e), scope);
-      }
-    }
-    if (snapshotDue({ lastSnapshotMs: stored?.lastSnapshotMs, homeDirty }, tdOpts, snapshotIntervalMs)) {
-      try {
-        await snapshotHome(scope, session);
-      } catch (e) {
-        reportError("sandbox_snapshot", "teardown_snapshot_failed", errMessage(e), scope);
-      }
-    }
+    if (snapshotDue(stored, tdOpts, snapshotIntervalMs))
+      await attemptSnapshot(
+        stored,
+        (patch) => store.merge(scope, patch),
+        () => (homeSnapshots ? snapshotHome(scope, session) : captureCheckpoint(scope, session)),
+        (message) =>
+          reportError(
+            "sandbox_snapshot",
+            homeSnapshots ? "teardown_snapshot_failed" : "checkpoint_failed",
+            message,
+            scope,
+          ),
+      );
     if (tdOpts?.keepWarm) return;
     try {
       await session.pause();
       await store.merge(scope, { preservationState: "paused", preservationError: undefined });
       sessionByName.delete(handle.id);
+      pauseFailed.delete(handle.id);
     } catch (error) {
+      pauseFailed.add(handle.id);
       await store.merge(scope, { preservationState: "pause_failed", preservationError: errMessage(error) });
       reportError("sandbox_preservation", "pause_failed", errMessage(error), scope);
       throw error;

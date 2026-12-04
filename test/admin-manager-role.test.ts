@@ -7,7 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { createInsecureTestServer, createServer } from "../src/api/server.ts";
-import { buildApp, serverDeps } from "../src/wiring.ts";
+import { serverDeps } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
+import { testTenant as tenant } from "./support/test-tenant.ts";
 import type { ServerDeps } from "../src/api/deps.ts";
 import { testConfig } from "./support/test-config.ts";
 import { adminStatusFromGrants, parseAdminGrants } from "../src/admin/admin-service.ts";
@@ -16,7 +18,6 @@ import { ADMIN_RESOURCES } from "../src/api/routes/admin-resources.ts";
 import { adminRoutes } from "../src/api/routes/admin.ts";
 import { skillPackRoutes } from "../src/api/routes/skill-packs.ts";
 import { apiRoutes, rawRoutes } from "../src/api/routes/index.ts";
-import { unattendedGrantRefusal } from "../src/cron/authority.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS, CONTROL_PLANE_AUD } from "../src/auth/capability-token.ts";
 
 const ORG = "org:default-org";
@@ -27,7 +28,7 @@ const OTHER = "user-uma";
 async function start(extraDeps: Partial<ServerDeps> = {}) {
   const config = testConfig({ dataDir: mkdtempSync(join(tmpdir(), "admin-manager-")) });
   const built = buildApp(config);
-  await built.admin.createGrant(ALICE, { principalId: MANAGER, role: "org_manager", scopeId: ORG });
+  await built.admin.createGrant(tenant, ALICE, { principalId: MANAGER, role: "org_manager", scopeId: ORG });
   await built.directory.replaceChannels(
     [
       { channelId: "CPUB", name: "general", isPrivate: false },
@@ -63,12 +64,16 @@ async function start(extraDeps: Partial<ServerDeps> = {}) {
   ] as const) {
     const session = await built.sessions.getOrCreateByThread(thread, kind, scope);
     await built.sessions.addParticipant(session.id, OTHER);
-    const { lease } = await built.sessions.acquireLease(session.id);
-    await built.sessions.append(lease!, { type: "user", payload: { text: `said in ${thread}` }, scopeLabel: scope });
-    await built.sessions.releaseLease(lease!);
+    await built.sessions.append({ sessionId: session.id }, { kind: "UserMessage", text: `said in ${thread}` });
     sessionIds[scope] = session.id;
   }
-  await built.memory.capture(`personal:${OTHER}`, ["a private note"], Date.now(), OTHER, { mode: "explicit" });
+  await built.memory.capture(
+    `personal:${OTHER}`,
+    ["a private note"],
+    Date.now(),
+    { actorId: OTHER, context: "conversation" },
+    { mode: "explicit" },
+  );
   for (const scope of [`personal:${OTHER}`, "channel:CPUB", "group:GTHEIRS"]) {
     await built.app.createCron({
       ownerScopeId: scope,
@@ -173,7 +178,7 @@ test("a manager cannot grant, revoke, or impersonate", async () => {
     });
     assert.equal(link.status, 403);
     assert.equal((await s.asManager("DELETE", "/v1/admin/principal-links/admin-bob")).status, 403);
-    const roles = (await s.built.admin.listGrants()).map((g) => `${g.principalId}:${g.role}`).sort();
+    const roles = (await s.built.admin.listGrants(tenant)).map((g) => `${g.principalId}:${g.role}`).sort();
     assert.deepEqual(roles, ["admin-alice:org_admin", "admin-bob:org_admin", `${MANAGER}:org_manager`]);
   } finally {
     await s.close();
@@ -189,17 +194,17 @@ test("an org admin can grant and revoke the manager role, and still impersonates
       scopeId: ORG,
     });
     assert.equal(grant.status, 200);
-    assert.equal((await s.built.admin.adminStatusOf({ id: OTHER, type: "internal" })).role, "org_manager");
+    assert.equal((await s.built.admin.adminStatusOf(tenant, { id: OTHER, type: "internal" })).role, "org_manager");
     const revoke = await s.asAdmin("DELETE", `/v1/admin/grants/${OTHER}?scope=${q(ORG)}&role=org_manager`);
     assert.equal(revoke.status, 200);
-    assert.equal((await s.built.admin.adminStatusOf({ id: OTHER, type: "internal" })).isAdmin, false);
+    assert.equal((await s.built.admin.adminStatusOf(tenant, { id: OTHER, type: "internal" })).isAdmin, false);
     assert.equal((await s.asAdmin("POST", "/v1/admin/impersonate", { target: OTHER })).status, 200);
   } finally {
     await s.close();
   }
 });
 
-test("a manager can promote skills org-wide and give their crons unattended grants", async () => {
+test("a manager can promote skills org-wide", async () => {
   const s = await start();
   try {
     const skill = async (owner: string) =>
@@ -214,13 +219,6 @@ test("a manager can promote skills org-wide and give their crons unattended gran
     await assert.rejects(s.built.app.promoteSkill(mine.id, ORG, OTHER, true), /only an org admin/);
     await assert.rejects(s.built.app.promoteSkill(theirs.id, ORG, MANAGER, true), /spaces they can read/);
     assert.equal((await s.built.app.promoteSkill(mine.id, ORG, MANAGER, true)).scopeId, ORG);
-    const own = (owner: string) => ({ owner, ownerScopeId: `personal:${owner}` });
-    const live = (actorId: string) => ({ actorId, liveActor: true });
-    assert.equal(await unattendedGrantRefusal(s.built.app, s.built.admin, own(MANAGER), live(MANAGER)), null);
-    assert.match(
-      String(await unattendedGrantRefusal(s.built.app, s.built.admin, own(OTHER), live(OTHER))),
-      /current org admin/,
-    );
   } finally {
     await s.close();
   }
@@ -255,11 +253,6 @@ test("a manager imports skill packs only into spaces they can read and cannot re
       authCredentialSlug: "gh",
     });
     assert.equal(withOrgCredential.status, 403);
-    assert.equal(
-      (await s.asManager("POST", `/v1/admin/scopes/${q(ORG)}/auto-flagger/test`, {})).status,
-      403,
-      "the auto flagger test samples every scope's messages",
-    );
   } finally {
     await s.close();
   }
@@ -373,7 +366,7 @@ test("a manager can open Spend and redirect output only for crons in spaces they
     assert.equal((await send({ type: "principal", target: "outsider@example.com" })).status, 403);
     assert.equal((await send({ type: "principal", target: MANAGER })).status, 200);
     assert.equal((await send({ type: "principal", target: OTHER })).status, 200);
-    assert.equal((await send({ type: "principal", target: MANAGER, audienceScopeId: "channel:CPUB" })).status, 403);
+    assert.equal((await send({ type: "principal", target: MANAGER, audienceScopeId: "channel:CPUB" })).status, 400);
   } finally {
     await s.close();
   }
@@ -388,7 +381,7 @@ test("a manager's agent has the manager's dashboard powers and no way to raise i
     apiBaseUrl: "http://core.example.test",
   });
   const built = buildApp(config);
-  await built.admin.createGrant(ALICE, { principalId: MANAGER, role: "org_manager", scopeId: ORG });
+  await built.admin.createGrant(tenant, ALICE, { principalId: MANAGER, role: "org_manager", scopeId: ORG });
   const server = createServer(built.app, {
     ...serverDeps(config, built),
     capabilitySecret: secret,
@@ -429,7 +422,7 @@ test("a manager's agent has the manager's dashboard powers and no way to raise i
     }
     assert.equal((await asAgentOf(MANAGER, "POST", "/v1/admin/impersonate", { target: OTHER })).status, 403);
     assert.equal((await asAgentOf(MANAGER, "POST", "/v1/admin/users/invite", { email: "a@example.com" })).status, 403);
-    assert.deepEqual((await built.admin.listGrants()).map((g) => `${g.principalId}:${g.role}`).sort(), [
+    assert.deepEqual((await built.admin.listGrants(tenant)).map((g) => `${g.principalId}:${g.role}`).sort(), [
       "admin-alice:org_admin",
       "admin-bob:org_admin",
       `${MANAGER}:org_manager`,
@@ -444,14 +437,9 @@ test("a manager's transcript view leaves out raw model requests behind deliverie
   try {
     const scope = `personal:${MANAGER}`;
     const source = await s.built.sessions.getOrCreateByThread("agent:main:monitor:m-mia", "dm", scope);
-    const { lease } = await s.built.sessions.acquireLease(source.id);
-    const user = await s.built.sessions.append(lease!, { type: "user", payload: { text: "wake" }, scopeLabel: scope });
-    const reply = await s.built.sessions.append(lease!, {
-      type: "assistant",
-      payload: { text: "Reminder." },
-      scopeLabel: scope,
-    });
-    await s.built.sessions.releaseLease(lease!);
+    const writer = { sessionId: source.id };
+    const user = await s.built.sessions.append(writer, { kind: "UserMessage", text: "wake" });
+    const reply = await s.built.sessions.append(writer, { kind: "AgentMessage", text: "Reminder." });
     await s.built.sessions.recordLlmRequest(source.id, {
       turnSeq: user.seq,
       step: 0,
@@ -500,7 +488,7 @@ test("an org admin sign-in cannot be linked onto a manager identity", async () =
     });
     assert.equal(r.status, 400);
     assert.match(((await r.json()) as { message: string }).message, /holds an org admin grant/);
-    assert.equal((await s.built.admin.adminStatusOf({ id: MANAGER, type: "internal" })).role, "org_manager");
+    assert.equal((await s.built.admin.adminStatusOf(tenant, { id: MANAGER, type: "internal" })).role, "org_manager");
   } finally {
     await s.close();
   }
@@ -543,7 +531,7 @@ test("a manager reads conversations only in spaces they belong to or that are pu
         assert.equal((await s.asManager("GET", `/v1/admin/sessions/${id}?scope=${q(via)}`)).status, 403, scope);
         assert.equal((await s.asManager("GET", `/v1/admin/sessions/${id}/llm?scope=${q(via)}`)).status, 403, scope);
       }
-      for (const path of ["runs", "errors", "audit", "egress", "metrics", "deliveries/shadow", "memory", "files"]) {
+      for (const path of ["errors", "audit", "egress", "deliveries/shadow", "memory", "files"]) {
         assert.equal((await s.asManager("GET", `/v1/admin/${path}?scope=${q(scope)}`)).status, 403, `${path} ${scope}`);
       }
       const [note] = (await s.built.memory.facts!(`personal:${OTHER}`)).map((f) => f.id);
@@ -560,7 +548,7 @@ test("a manager reads conversations only in spaces they belong to or that are pu
       (await s.built.memory.facts!(`personal:${OTHER}`)).map((f) => f.text),
       ["a private note"],
     );
-    for (const path of ["sessions", "runs", "errors", "audit", "egress", "metrics", "deliveries/shadow"]) {
+    for (const path of ["sessions", "errors", "audit", "egress", "deliveries/shadow"]) {
       assert.equal((await s.asManager("GET", `/v1/admin/${path}?scope=${q(ORG)}`)).status, 403, `${path} org-wide`);
     }
     assert.equal((await s.asManager("GET", `/v1/admin/users/${OTHER}`)).status, 403);

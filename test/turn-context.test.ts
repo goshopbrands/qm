@@ -1,37 +1,37 @@
 import { createAclStore } from "../src/acl/acl-store.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { resolveTurnContext } from "../src/resolution/turn-context.ts";
-import { createLocalWorkspaceStore } from "../src/workspace/workspace-store.ts";
-import { createMemoryService } from "../src/memory/memory-service.ts";
-import { createMemoryConfigStore } from "../src/resolution/config-store.ts";
-import { createMemoryFileArtifactStore } from "../src/files/file-artifact-store.ts";
 import { createMemoryDurableByteStore } from "../src/files/durable-byte-store.ts";
-import { createAuditLog } from "../src/audit/audit-log.ts";
 import type { Resolution, Session } from "../src/types.ts";
 import { renderRecall } from "../src/memory/cross-scope.ts";
+import { createSemanticMemoryService } from "../src/memory/semantic-recall.ts";
+import { scoredMemoryIndex } from "./support/scored-memory-index.ts";
+import { createPostgresAuditLog } from "../src/admin/postgres-audit-log.ts";
+import { createPostgresFileArtifactStore } from "../src/files/postgres-file-artifact-store.ts";
+import { createPostgresMemoryService } from "../src/memory/postgres-memory-service.ts";
+import { testConfigStore, testDatabaseUrl } from "./support/test-database.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
+import { testTenant as tenant } from "./support/test-tenant.ts";
 
 async function fixture() {
-  const workspace = createLocalWorkspaceStore(mkdtempSync(join(tmpdir(), "turn-context-")));
-  const memory = createMemoryService(workspace);
-  const config = createMemoryConfigStore("test", { defaultSharingPosture: "open" });
-  const files = createMemoryFileArtifactStore(createMemoryDurableByteStore());
-  const auditLog = createAuditLog();
+  const memory = createPostgresMemoryService(testDatabaseUrl());
+  const config = testConfigStore("test", { defaultSharingPosture: "open" });
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const auditLog = createPostgresAuditLog(testDatabaseUrl());
   let member = true;
   const resolution = {
-    layers: [
-      { scopeId: "personal:alice", mode: "rw", mountPath: "" },
-      { scopeId: "org:test", mode: "ro", mountPath: "global" },
-    ],
+    writableScopeId: "personal:alice",
+    readOnlyScopeIds: ["org:test"],
     orgScopeId: "org:test",
     sharingPosture: "open",
     grantedHandles: [],
   } as unknown as Resolution;
-  const acl = createAclStore(undefined, { resolveFiles: (refs) => files.resolveByIds(refs) });
+  const acl = createAclStore(createPostgresGrantStore(testDatabaseUrl()), {
+    resolveFiles: (refs) => files.resolveByIds(refs),
+  });
   const input: Parameters<typeof resolveTurnContext>[0] = {
+    tenant,
     actor: { id: "alice", type: "internal" },
     audience: [{ id: "alice", type: "internal" }],
     acl,
@@ -101,7 +101,7 @@ test("one context recalls capped, source-labelled memory and shares authority wi
   assert.ok(result && "bytes" in result);
   assert.equal(Buffer.from(result.bytes!).toString(), "PLAN_CONTENT");
   assert.equal(await context.readFile("shared/open-channel-other/plan.txt"), null);
-  const events = await auditLog.events();
+  const events = await auditLog.events(tenant);
   assert.ok(events.some((e) => e.resource === "memory" && e.detail?.includes("channel:eng")));
   assert.ok(events.some((e) => e.resource === "1".repeat(32) && e.detail?.includes("channel:eng")));
 });
@@ -151,6 +151,7 @@ test("fresh turn re-resolves membership after an earlier successful read", async
 test("skill discovery uses the same included scopes and audience-filtered explicit grants", async () => {
   const { input, acl, removeMember } = await fixture();
   await acl.grant(
+    tenant,
     {
       ownerScopeId: "personal:owner",
       ref: "skill:explicit",
@@ -202,6 +203,7 @@ test("skill discovery refreshes carried membership and explicit grants in the sa
   const context = await resolveTurnContext(input);
   assert.deepEqual((await context.listSkills()).sharingSources, ["channel:eng"]);
   await acl.grant(
+    tenant,
     {
       ownerScopeId: "personal:owner",
       ref: "skill:new",
@@ -213,7 +215,7 @@ test("skill discovery refreshes carried membership and explicit grants in the sa
   );
   await context.listSkills();
   assert.deepEqual(seen[1]!.grants, [{ id: "new", ownerScopeId: "personal:owner" }]);
-  await acl.revoke("personal:owner", "skill:new", "personal:alice", "owner");
+  await acl.revoke(tenant, "personal:owner", "skill:new", "personal:alice", "owner");
   removeMember();
   assert.deepEqual((await context.listSkills()).sharingSources, []);
   assert.deepEqual(seen[2], { scopes: ["personal:alice", "org:test"], grants: [] });
@@ -222,6 +224,7 @@ test("skill discovery refreshes carried membership and explicit grants in the sa
 test("source selection precedes name shadowing and preserves skill-level grants", async () => {
   const { input, acl } = await fixture();
   await acl.grant(
+    tenant,
     {
       ownerScopeId: "personal:owner",
       ref: "skill:one",
@@ -245,4 +248,33 @@ test("source selection precedes name shadowing and preserves skill-level grants"
   assert.deepEqual(seen[1], { scopes: [], grants: [{ id: "one", ownerScopeId: "personal:owner" }] });
   await context.listSkills(["personal:stranger"]);
   assert.deepEqual(seen[2], { scopes: [], grants: [] });
+});
+
+test("semantic recall reuses the turn's memory snapshot instead of reloading notebooks", async () => {
+  const { input, memory } = await fixture();
+  await memory.capture("org:test", ["ORG_FACT"], Date.now());
+  const loads: string[] = [];
+  const counted = {
+    ...memory,
+    facts: async (scope: string) => {
+      loads.push(scope);
+      return memory.facts!(scope);
+    },
+  };
+  const embedder = { id: "test", embed: async (texts: string[]) => texts.map(() => [1, 0]) };
+  input.memory = createSemanticMemoryService(
+    counted,
+    async () => embedder,
+    scoredMemoryIndex(memory, (text) => (text === "LAST_FACT" ? 1 : 0)),
+  );
+  const context = await resolveTurnContext(input);
+  const snapshot = await context.memorySnapshot();
+  assert.deepEqual(loads.sort(), ["channel:eng", "org:test", "personal:alice"]);
+  loads.length = 0;
+  const recalled = await context.recallMemory("anything", Promise.resolve(snapshot.loaded));
+  assert.deepEqual(
+    recalled.map((fact) => fact.text),
+    ["- (" + new Date().toISOString().slice(0, 10) + ") LAST_FACT"],
+  );
+  assert.deepEqual(loads, []);
 });

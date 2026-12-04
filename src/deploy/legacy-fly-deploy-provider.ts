@@ -1,6 +1,6 @@
 import { pack } from "tar-stream";
 import type { Deployment, DeploymentVersion } from "./deploy-store.ts";
-import type { DeployEndpoint, DeployProvider, DeployReconcileInput } from "./deploy-provider.ts";
+import type { DeployEndpoint, DeployProvider } from "./deploy-provider.ts";
 import { normalizeRelPath, readTree } from "./deploy-fs.ts";
 import { DEPARTING_VOLUME_STATES } from "./fly-deploy-provider.ts";
 import { errMessage, swallow } from "../util/errors.ts";
@@ -370,7 +370,7 @@ export function createLegacyFlyDeployProvider(opts: FlyDeployProviderOptions): D
     d: Deployment,
     version: DeploymentVersion,
     volume: FlyVolume,
-    input?: DeployReconcileInput,
+    gitBundle?: Uint8Array,
   ): Promise<{ config: FlyMachineConfig; blobId: string }> => {
     const home = version.homeDir
       ? (await readTree(version.homeDir, { tolerateMissing: true })).map((file) => ({
@@ -380,10 +380,10 @@ export function createLegacyFlyDeployProvider(opts: FlyDeployProviderOptions): D
       : [];
     let payloadFiles: Array<{ path: string; data: Uint8Array }>;
     let materialize: string;
-    if (input?.gitBundle && version.commit) {
+    if (gitBundle && version.commit) {
       if (!/^[0-9a-f]{40}$/i.test(version.commit)) throw new Error(`invalid deploy commit: ${version.commit}`);
       payloadFiles = [
-        { path: "bundle", data: input.gitBundle },
+        { path: "bundle", data: gitBundle },
         ...home.map((file) => ({ ...file, path: file.path.replace(/^root\//, "home/") })),
       ];
       const ref = `refs/deploy-commits/${version.commit}`;
@@ -458,11 +458,7 @@ export function createLegacyFlyDeployProvider(opts: FlyDeployProviderOptions): D
       blobId: blob.blobId,
     };
   };
-  const place = async (
-    d: Deployment,
-    version: DeploymentVersion,
-    input?: DeployReconcileInput,
-  ): Promise<DeployEndpoint> => {
+  const place = async (d: Deployment, version: DeploymentVersion, gitBundle?: Uint8Array): Promise<DeployEndpoint> => {
     ensureConfigured();
     const name = appName(d);
     const app = await api.getApp(name);
@@ -474,7 +470,7 @@ export function createLegacyFlyDeployProvider(opts: FlyDeployProviderOptions): D
     const machine = await machineFor(name, d.id);
     if (app) await api.ensureFlycast(name);
     const volume = await volumeFor(name, machine);
-    const { config, blobId } = await buildConfig(d, version, volume, input);
+    const { config, blobId } = await buildConfig(d, version, volume, gitBundle);
     let placed: FlyMachine | null = null;
     let updated: FlyMachine | null = null;
     const releaseExists = async (releaseId: string | undefined): Promise<boolean> => {
@@ -589,9 +585,9 @@ export function createLegacyFlyDeployProvider(opts: FlyDeployProviderOptions): D
     }
   };
   return {
-    profile: { managedScaleToZero: true, inPlaceReconcile: true, dataDir: DATA_DIR },
+    profile: { managedScaleToZero: true, dataDir: DATA_DIR },
     apply: (d, version) => place(d, version),
-    reconcile: (d, version, input) => place(d, version, input),
+    reconcile: (d, version, gitBundle) => place(d, version, gitBundle),
     async resolveEndpoint(d): Promise<DeployEndpoint | null> {
       ensureConfigured();
       const name = appName(d);

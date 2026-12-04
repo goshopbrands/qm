@@ -59,3 +59,34 @@ export function parseRegisteredModel(value: unknown): RegisteredModel {
     ? embeddingSchema.parse(value)
     : parseModelOverlay(value);
 }
+
+const overlayState = {
+  overlays: new Map<string, RegisteredModel>(),
+  unavailable: new Map<string, string>(),
+  snapshot: JSON.stringify([[], [], []]),
+};
+
+export function overlayModel(id: string): RegisteredModel | undefined {
+  return overlayState.overlays.get(id);
+}
+
+export function overlayModels(): RegisteredModel[] {
+  return [...overlayState.overlays.values()];
+}
+
+export function overlayUnavailableReason(id: string): string | undefined {
+  return overlayState.unavailable.get(id);
+}
+
+export function publishModelOverlays(
+  next: Map<string, RegisteredModel>,
+  unavailable: Map<string, string>,
+  deleted: readonly string[],
+): void {
+  const state = overlayState;
+  const nextSnapshot = JSON.stringify([[...next], [...unavailable], deleted]);
+  if (nextSnapshot === state.snapshot) return;
+  state.overlays = next;
+  state.unavailable = unavailable;
+  state.snapshot = nextSnapshot;
+}

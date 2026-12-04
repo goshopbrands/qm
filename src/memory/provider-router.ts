@@ -1,6 +1,15 @@
-import { disclosedMemory } from "./disclosure.ts";
-import { parseScopeId, type ScopeId, type ScopeKind } from "../types.ts";
-import type { MemoryService } from "./memory-service.ts";
+import { disclosedMemory, MemoryRecallWithheld } from "./disclosure.ts";
+import { isSystemActor, parseScopeId, type ScopeId, type ScopeKind } from "../types.ts";
+import type { McpEnvelope } from "../mcp/mcp-client.ts";
+import {
+  changesNotebookOnly,
+  type MemoryProviderOutcome,
+  type MemoryRecallContext,
+  type MemoryService,
+} from "./memory-service.ts";
+import type { MemoryCandidate } from "./facts.ts";
+import { failedOutcome, strictFailure, withEnvelope } from "./provider-outcome.ts";
+import { OutsideAudience } from "../directory/person.ts";
 
 export type MemoryCapturePolicy = "off" | "explicit" | "automatic";
 
@@ -35,9 +44,52 @@ export function createRoutedMemoryService(opts: {
     if (!provider) throw new Error(`unknown memory provider: ${route.provider}`);
     return provider;
   };
+  const tagged = (route: MemoryProviderRoute, rows: MemoryCandidate[]): MemoryCandidate[] =>
+    route.provider === "default"
+      ? rows
+      : rows.map((row) => ({
+          ...row,
+          ...(row.ref === undefined ? {} : { ref: `${route.provider}:${row.ref}` }),
+          source: { provider: route.provider, label: route.label ?? route.provider },
+        }));
   const managerFor = (scopeId: ScopeId): MemoryService | undefined => {
     const route = routesFor(scopeId).find((candidate) => candidate.manage !== false);
     return route ? providerFor(route) : undefined;
+  };
+  async function attempt<T>(
+    route: MemoryProviderRoute,
+    scopeId: ScopeId,
+    operation: "recall" | "query" | "capture",
+    context: Pick<MemoryRecallContext, "report"> | undefined,
+    run: () => Promise<T>,
+    settle: (value: T, envelope: McpEnvelope) => Pick<MemoryProviderOutcome, "outcome" | "added">,
+    fallback: T,
+  ): Promise<{ value: T; error?: unknown }> {
+    const started = Date.now();
+    const report = (fields: Omit<MemoryProviderOutcome, "provider" | "scope" | "ms">) =>
+      context?.report?.({ provider: route.provider, scope: scopeId, ms: Date.now() - started, ...fields });
+    try {
+      const { value, envelope } = await withEnvelope(run);
+      report({ ...settle(value, envelope), ...(envelope.code ? { code: envelope.code } : {}) });
+      return { value };
+    } catch (error) {
+      if (error instanceof MemoryRecallWithheld) return { value: fallback };
+      const failed = failedOutcome(error);
+      if (error instanceof OutsideAudience) {
+        report(failed);
+        opts.onError?.(error, route.provider, operation);
+        return { value: fallback };
+      }
+      report(operation === "capture" && failed.outcome === "timed_out" ? { ...failed, outcome: "unknown" } : failed);
+      if (!route.failOpen) return { value: fallback, error };
+      opts.onError?.(error, route.provider, operation);
+      return { value: fallback };
+    }
+  }
+  const strict = <T>(results: readonly { value: T; error?: unknown }[]): T[] => {
+    const failure = results.find((result) => result.error !== undefined);
+    if (failure) throw strictFailure(failure.error);
+    return results.map((result) => result.value);
   };
 
   return {
@@ -47,61 +99,76 @@ export function createRoutedMemoryService(opts: {
         providers: Object.fromEntries(
           Object.entries(opts.providers).map(([name, provider]) => [name, disclosedMemory(provider, access)]),
         ),
+        routes: access.notebookOnly
+          ? opts.routes.filter((route) => opts.providers[route.provider]?.facts)
+          : opts.routes,
       });
     },
     async recall(scopeId, context) {
       const routes = routesFor(scopeId).filter((route) => route.recall !== false);
-      const batches = await Promise.all(
-        routes.map(async (route) => {
-          try {
-            return { route, rows: await providerFor(route).recall(scopeId, context) };
-          } catch (error) {
-            if (!route.failOpen) throw error;
-            opts.onError?.(error, route.provider, "recall");
-            return { route, rows: [] };
-          }
-        }),
+      const batches = strict(
+        await Promise.all(
+          routes.map((route) =>
+            attempt(
+              route,
+              scopeId,
+              "recall",
+              context,
+              () => providerFor(route).recall(scopeId, context),
+              (rows) => ({ outcome: rows.length ? "ok" : "empty" }),
+              [],
+            ),
+          ),
+        ),
       );
-      const present = batches.filter(({ rows }) => rows.length);
-      return present.flatMap(({ route, rows }) => {
-        const label = route.label ?? (present.length > 1 ? route.provider : undefined);
-        return rows.map((row) => (label && row.id === undefined ? { ...row, text: `### ${label}\n${row.text}` } : row));
-      });
+      return routes.flatMap((route, index) => tagged(route, batches[index]!));
     },
 
-    async capture(scopeId, facts, at, author, context) {
+    async capture(scopeId, facts, at, by, context) {
       const mode = context?.mode ?? "explicit";
       const routes = routesFor(scopeId).filter((route) => captureAllowed(route.capture, mode));
-      const counts = await Promise.all(
-        routes.map(async (route) => {
-          try {
+      const notebookOnly =
+        changesNotebookOnly(by) ||
+        (context?.conversationScopeId !== undefined && context.conversationScopeId !== scopeId);
+      const counts = strict(
+        await Promise.all(
+          routes.map((route) => {
             const provider = providerFor(route);
-            if (context?.conversationScopeId && context.conversationScopeId !== scopeId && !provider.facts) return 0;
-            return await provider.capture(scopeId, facts, at, author, context);
-          } catch (error) {
-            if (!route.failOpen) throw error;
-            opts.onError?.(error, route.provider, "capture");
-            return 0;
-          }
-        }),
+            if (notebookOnly && !provider.facts) return { value: 0 };
+            if (provider.attestActor && isSystemActor(by?.actorId)) return { value: 0 };
+            return attempt(
+              route,
+              scopeId,
+              "capture",
+              context,
+              () => provider.capture(scopeId, facts, at, by, context),
+              (added, envelope) => ({ outcome: envelope.status === "pending" ? "pending" : "committed", added }),
+              0,
+            );
+          }),
+        ),
       );
       return counts.length ? Math.max(...counts) : 0;
     },
 
     async query(scopeId, q, limit = 20, context) {
       const routes = routesFor(scopeId).filter((route) => route.recall !== false);
-      const rows = await Promise.all(
-        routes.map(async (route) => {
-          try {
-            return await providerFor(route).query(scopeId, q, limit, context);
-          } catch (error) {
-            if (!route.failOpen) throw error;
-            opts.onError?.(error, route.provider, "query");
-            return [];
-          }
-        }),
+      const batches = strict(
+        await Promise.all(
+          routes.map((route) =>
+            attempt(
+              route,
+              scopeId,
+              "query",
+              context,
+              () => providerFor(route).query(scopeId, q, limit, context),
+              (hits) => ({ outcome: hits.length ? "ok" : "empty" }),
+              [],
+            ),
+          ),
+        ),
       );
-      return [...new Set(rows.flat())].slice(0, limit);
+      return routes.flatMap((route, index) => tagged(route, batches[index]!));
     },
 
     async read(scopeId) {
@@ -113,16 +180,16 @@ export function createRoutedMemoryService(opts: {
       return (await managerFor(scopeId)?.facts?.(scopeId)) ?? [];
     },
 
-    async edit(scopeId, edits, author, context) {
+    async edit(scopeId, edits, by, context) {
       const manager = managerFor(scopeId);
       if (!manager?.edit) throw new Error(`memory for ${scopeId} is not directly editable`);
-      await manager.edit(scopeId, edits, author, context);
+      await manager.edit(scopeId, edits, by, context);
     },
 
-    async delete(scopeId, ids, author) {
+    async delete(scopeId, ids, by) {
       const manager = managerFor(scopeId);
       if (!manager?.delete) throw new Error(`memory for ${scopeId} is not directly editable`);
-      await manager.delete(scopeId, ids, author);
+      await manager.delete(scopeId, ids, by);
     },
 
     async metadata() {

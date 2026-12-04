@@ -13,6 +13,7 @@ export interface MemoryDisclosure {
   nativeScopes: readonly ScopeId[];
   audience: readonly Principal[];
   open: boolean;
+  notebookOnly?: boolean;
   config?: Pick<ScopedConfigStore, "resolveSharingPostureDurable">;
   isCurrentSharedScopeMember?: IsCurrentSharedScopeMember;
   currentScopeMembers?: CurrentScopeMembers;
@@ -83,20 +84,22 @@ function memoryDisclosurePolicy(input: MemoryDisclosure) {
         return false;
       }
     },
-    async allows(home: ScopeId, record: MemoryProvenance): Promise<boolean> {
-      try {
+    allows(home: ScopeId, record: MemoryProvenance): Promise<boolean> {
+      const { sensitivity, sourceUnknown, sources } = record;
+      return once(`allows:${home}:${JSON.stringify([sensitivity, sourceUnknown, sources])}`, async () => {
         const homeAllowed = async () => (await narrow(home)) || (await sourceAllowed(home, "unknown"));
-        if ((record.sourceUnknown || record.sensitivity === "unknown") && !(await homeAllowed())) return false;
-        if (!record.sources.length) return record.sourceUnknown && (await homeAllowed());
-        return (await Promise.all(record.sources.map((source) => sourceAllowed(source, record.sensitivity)))).every(
-          Boolean,
-        );
-      } catch (e) {
-        swallow("memory disclosure: allows", e);
-        return false;
-      }
+        if ((sourceUnknown || sensitivity === "unknown") && !(await homeAllowed())) return false;
+        if (!sources.length) return sourceUnknown && (await homeAllowed());
+        return (await Promise.all(sources.map((source) => sourceAllowed(source, sensitivity)))).every(Boolean);
+      });
     },
   };
+}
+
+export class MemoryRecallWithheld extends Error {
+  constructor(scope: ScopeId) {
+    super(`memory for ${scope} is withheld from this conversation`);
+  }
 }
 
 export class MemoryDisclosureDenied extends Error {
@@ -113,11 +116,19 @@ export function disclosedMemory(memory: MemoryService, access: MemoryDisclosure)
   const listed = memory.facts?.bind(memory);
   if (!listed) {
     const narrow = (scope: ScopeId) => memoryDisclosurePolicy(access).narrow(scope);
+    const withheld = async (scope: ScopeId) => {
+      if (!(await narrow(scope))) throw new MemoryRecallWithheld(scope);
+    };
     return {
       ...memory,
-      recall: async (scope, context) => ((await narrow(scope)) ? memory.recall(scope, context) : []),
-      query: async (scope, query, limit, context) =>
-        (await narrow(scope)) ? memory.query(scope, query, limit, context) : [],
+      recall: async (scope, context) => {
+        await withheld(scope);
+        return memory.recall(scope, context);
+      },
+      query: async (scope, query, limit, context) => {
+        await withheld(scope);
+        return memory.query(scope, query, limit, context);
+      },
       read: async (scope) => ((await narrow(scope)) ? memory.read(scope) : ""),
     };
   }
@@ -136,22 +147,23 @@ export function disclosedMemory(memory: MemoryService, access: MemoryDisclosure)
   return {
     ...memory,
     facts: visible,
-    async edit(scope, edits, author, context) {
+    async edit(scope, edits, by, context) {
       await editable(
         scope,
         edits.map((edit) => edit.id),
       );
-      await memory.edit!(scope, edits, author, context);
+      await memory.edit!(scope, edits, by, context);
     },
-    async delete(scope, ids, author) {
+    async delete(scope, ids, by) {
       await editable(scope, ids);
-      await memory.delete!(scope, ids, author);
+      await memory.delete!(scope, ids, by);
     },
     read: async (scope) => renderFacts(await visible(scope)),
     async recall(scope, context) {
       const shown = new Set((await visible(scope)).map((fact) => fact.id));
       return (await memory.recall(scope, context)).filter((row) => row.id !== undefined && shown.has(row.id));
     },
-    query: async (scope, query, limit = 20) => queryFacts(await visible(scope), query, limit),
+    query: async (scope, query, limit = 20, context) =>
+      queryFacts(await visible(scope), query, limit, context?.sessionId),
   };
 }

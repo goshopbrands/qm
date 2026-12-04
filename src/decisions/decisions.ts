@@ -1,13 +1,15 @@
+import type { Tenant } from "../tenants/context.ts";
 const DECISION_HOOK_POINTS = {
   user_input: { actions: ["allow", "block"], decide: "most_restrictive" },
   tool_response: { actions: ["allow", "block"], decide: "most_restrictive" },
   turn_start: { actions: ["keep", "use_runtime"], decide: "most_confident" },
+  turn_end: { actions: ["keep", "retry", "prod"], decide: "most_confident" },
   goal_check: { actions: ["continue", "complete", "step_back", "pause"], decide: "most_confident" },
 } as const satisfies Record<string, { actions: readonly string[]; decide: "most_restrictive" | "most_confident" }>;
 export type DecisionHook = keyof typeof DECISION_HOOK_POINTS;
 type DecisionAction<H extends DecisionHook = DecisionHook> = (typeof DECISION_HOOK_POINTS)[H]["actions"][number];
 const DECISION_HOOKS = Object.keys(DECISION_HOOK_POINTS) as DecisionHook[];
-const LIVE_DECISION_HOOKS: readonly DecisionHook[] = ["turn_start"];
+const LIVE_DECISION_HOOKS: readonly DecisionHook[] = ["turn_start", "turn_end"];
 const rank = (hook: DecisionHook, action: string) =>
   (DECISION_HOOK_POINTS[hook].actions as readonly string[]).indexOf(action);
 
@@ -67,6 +69,7 @@ export interface DecisionQuestion {
 
 export interface DecisionBackend {
   choose(input: {
+    tenant: Tenant;
     questions: Record<string, DecisionQuestion>;
     state: string;
     model: DecisionModelRef;
@@ -141,6 +144,8 @@ export function parseDecisionRule(
     const rt = o.runtime as Record<string, unknown> | undefined;
     if ((o.action === "use_runtime") !== (rt !== undefined))
       return { error: `${r.id}.${key}: runtime is required with use_runtime and only allowed there` };
+    if ((o.action === "retry" || o.action === "prod") && !(typeof o.message === "string" && o.message.trim()))
+      return { error: `${r.id}.${key}: ${String(o.action)} needs a message telling the agent what to do` };
     if (
       rt !== undefined &&
       (typeof rt !== "object" ||
@@ -172,6 +177,8 @@ export function parseDecisionRule(
   if (count < 2 || count > MAX_OPTIONS) return { error: `${r.id}: needs 2 to ${MAX_OPTIONS} options` };
   if (typeof r.onError !== "string" || !Object.hasOwn(options, r.onError))
     return { error: `${r.id}: onError must name one of its options` };
+  if (r.hook === "turn_end" && options[r.onError]!.action !== "keep")
+    return { error: `${r.id}: onError must name a keep option; a classifier failure must not change the reply` };
   const m = (r.model ?? {}) as Record<string, unknown>;
   if (typeof m.provider !== "string" || !providers.some((p) => p.id === m.provider))
     return { error: `${r.id}: model.provider must name a configured decision provider` };
@@ -258,6 +265,7 @@ function settle(rule: DecisionRule, answer: Record<string, number> | Error | und
 }
 
 async function runGroup(
+  tenant: Tenant,
   rules: readonly DecisionRule[],
   state: string,
   backend: DecisionBackend,
@@ -266,6 +274,7 @@ async function runGroup(
   let answers: Record<string, Record<string, number> | Error>;
   try {
     answers = await backend.choose({
+      tenant,
       questions: Object.fromEntries(
         rules.map((r) => [
           r.id,
@@ -299,7 +308,10 @@ export const asError = (error: unknown): Error =>
         { cause: error },
       );
 
+export const classifierKey = (rule: DecisionRule): string => JSON.stringify([rule.model.provider, rule.model.model]);
+
 export async function runHook(
+  tenant: Tenant,
   rules: readonly DecisionRule[],
   hook: DecisionHook,
   state: string,
@@ -308,10 +320,12 @@ export async function runHook(
 ): Promise<{ decisive?: DecisionResult; results: DecisionResult[] }> {
   const groups = new Map<string, DecisionRule[]>();
   for (const rule of rules.filter((r) => r.hook === hook)) {
-    const key = JSON.stringify([rule.model.provider, rule.model.model]);
+    const key = classifierKey(rule);
     groups.set(key, [...(groups.get(key) ?? []), rule]);
   }
-  const results = (await Promise.all([...groups.values()].map((g) => runGroup(g, state, backend, signal)))).flat();
+  const results = (
+    await Promise.all([...groups.values()].map((g) => runGroup(tenant, g, state, backend, signal)))
+  ).flat();
   const confident = DECISION_HOOK_POINTS[hook].decide === "most_confident";
   const weight = (r: DecisionResult) => {
     if (!confident) return rank(hook, r.action);

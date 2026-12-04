@@ -1,6 +1,7 @@
 import { verifyDeployReleaseCapability } from "../../auth/capability-token.ts";
 import { CAPABILITY_HEADER } from "../contract.ts";
-import { headerValue, pipeToResponse, sendJson } from "../http.ts";
+import { headerValue, sendJson } from "../http.ts";
+import { relayStream } from "../../../plugins/chassis/src/http.ts";
 import type { BaseCtx, Route } from "./route.ts";
 
 async function getDeployRelease(ctx: BaseCtx): Promise<void> {
@@ -19,7 +20,7 @@ async function getDeployRelease(ctx: BaseCtx): Promise<void> {
   const release = await deps.deployReleaseTransfer.open(id);
   if (!release) return sendJson(res, 404, { error: "not_found" });
   res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(release.sizeBytes) });
-  pipeToResponse(res, release.stream, "deploy release read failed");
+  relayStream(release.stream, res);
 }
 
 export const deployReleaseRoutes: ReadonlyArray<Route<BaseCtx>> = [

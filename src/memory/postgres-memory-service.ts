@@ -3,6 +3,7 @@ import type { ScopeId } from "../types.ts";
 import { createPgPool, withPgTransaction } from "../persistence/pg-pool.ts";
 import { createNotebookMemory, type FactStoreTx, type MemoryService } from "./memory-service.ts";
 import { isMemorySensitivity, type MemoryFact } from "./facts.ts";
+import { tenantTables } from "../tenants/migrations.ts";
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS memory_facts(
@@ -73,31 +74,65 @@ function fact(row: Row): MemoryFact {
     sources: (row.sources as string[] | null) ?? [],
     sourceUnknown: row.source_unknown === true,
     ...(row.author ? { author: String(row.author) } : {}),
+    ...(row.session_id ? { sessionId: String(row.session_id) } : {}),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
 }
 
-const LIVE = `SELECT id, text, sensitivity, sources, source_unknown, author, created_at, updated_at
+const LIVE = `SELECT id, text, sensitivity, sources, source_unknown, author, session_id, created_at, updated_at
   FROM memory_facts WHERE scope_id = $1 AND deleted_at IS NULL ORDER BY id`;
 
+export const MEMORY_FACTS_MIGRATIONS = [
+  {
+    id: "memory/facts/0000-records-column",
+    statements: ["ALTER TABLE IF EXISTS memory_revisions ADD COLUMN IF NOT EXISTS records JSONB"],
+  },
+  { id: "memory/facts/0001", statements: SCHEMA },
+  {
+    id: "memory/facts/0002-text-hash",
+    statements: [
+      "ALTER TABLE memory_facts ADD COLUMN IF NOT EXISTS text_hash TEXT",
+      `CREATE OR REPLACE FUNCTION memory_facts_text_hash() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        NEW.text_hash := encode(sha256(convert_to(NEW.text, 'UTF8')), 'hex');
+        RETURN NEW;
+      END $$`,
+      "DROP TRIGGER IF EXISTS memory_facts_text_hash ON memory_facts",
+      `CREATE TRIGGER memory_facts_text_hash BEFORE INSERT OR UPDATE OF text ON memory_facts
+        FOR EACH ROW EXECUTE FUNCTION memory_facts_text_hash()`,
+      "UPDATE memory_facts SET text_hash = encode(sha256(convert_to(text, 'UTF8')), 'hex') WHERE text_hash IS NULL",
+      "ALTER TABLE memory_facts ALTER COLUMN text_hash SET NOT NULL",
+    ],
+  },
+  ...tenantTables("memory/facts/0003-tenants", [{ table: "memory_facts", primaryKey: "id" }]),
+  {
+    id: "memory/facts/0004-session-id",
+    statements: ["ALTER TABLE memory_facts ADD COLUMN IF NOT EXISTS session_id TEXT"],
+  },
+];
+
 export function createPostgresMemoryService(connectionString: string): MemoryService {
-  const { q, pool } = createPgPool(connectionString, [
-    {
-      id: "memory/facts/0000-records-column",
-      statements: ["ALTER TABLE IF EXISTS memory_revisions ADD COLUMN IF NOT EXISTS records JSONB"],
-    },
-    { id: "memory/facts/0001", statements: SCHEMA },
-  ]);
+  const { q, pool } = createPgPool(connectionString, MEMORY_FACTS_MIGRATIONS);
 
   function tx(client: PoolClient, scopeId: ScopeId): FactStoreTx {
     return {
       list: async () => (await client.query(LIVE, [scopeId])).rows.map(fact),
       async insert(f) {
         await client.query(
-          `INSERT INTO memory_facts(scope_id, text, sensitivity, sources, source_unknown, author, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [scopeId, f.text, f.sensitivity, f.sources, f.sourceUnknown, f.author ?? null, f.createdAt, f.updatedAt],
+          `INSERT INTO memory_facts(scope_id, text, sensitivity, sources, source_unknown, author, session_id, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          [
+            scopeId,
+            f.text,
+            f.sensitivity,
+            f.sources,
+            f.sourceUnknown,
+            f.author ?? null,
+            f.sessionId ?? null,
+            f.createdAt,
+            f.updatedAt,
+          ],
         );
       },
       async update(id, patch, at) {

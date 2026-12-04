@@ -1,6 +1,5 @@
 import { createSemanticMemoryService } from "../src/memory/semantic-recall.ts";
 import { createCurrentScopeMembers } from "../src/resolution/scope-membership.ts";
-import { createDirectoryStore } from "../src/directory/directory-store.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { disclosedMemory, MemoryDisclosureDenied, type MemoryDisclosure } from "../src/memory/disclosure.ts";
@@ -8,6 +7,8 @@ import { MemoryFactsMissing, renderFacts, type MemoryFact } from "../src/memory/
 import { createRoutedMemoryService } from "../src/memory/provider-router.ts";
 import type { MemoryService } from "../src/memory/memory-service.ts";
 import { recallText } from "./support/recall-text.ts";
+import { createPostgresDirectoryStore } from "../src/directory/postgres-directory-store.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 const actor = { id: "alice", type: "internal" as const };
 const bob = { id: "bob", type: "internal" as const };
@@ -51,8 +52,8 @@ function fixture() {
   const raw: MemoryService = {
     facts: async (scope) => notebooks.get(scope) ?? [],
     read: async (scope) => renderFacts(notebooks.get(scope) ?? []),
-    query: async () => ["OPAQUE_SENTINEL"],
-    recall: async () => [{ text: "OPAQUE_SENTINEL", score: 0.2 }],
+    query: async () => [{ text: "OPAQUE_SENTINEL" }],
+    recall: async () => [{ text: "OPAQUE_SENTINEL" }],
     capture: async () => 0,
     edit: async (_scope, changes) => void edits.push(...changes.map((change) => change.id)),
     delete: async (_scope, ids) => void edits.push(...ids),
@@ -79,7 +80,10 @@ test("Open memory continuity shares ordinary personal facts, not sensitive, rest
   f.put("personal:alice", "incomplete", "ordinary", "personal:alice", true);
   const view = disclosedMemory(f.raw, f.access);
   assert.equal(await view.read("personal:alice"), "- (2026-01-02) ordinary");
-  assert.deepEqual(await view.query("personal:alice", "ordinary"), ["#1 (2026-01-02) ordinary"]);
+  assert.deepEqual(
+    (await view.query("personal:alice", "ordinary")).map(({ text }) => text),
+    ["#1 (2026-01-02) ordinary"],
+  );
   assert.deepEqual(await view.query("personal:alice", "sensitive"), []);
   assert.equal((await view.facts!("personal:alice")).length, 1);
 });
@@ -128,7 +132,10 @@ test("opaque providers stay within their original audience, including routed que
     audience: [actor],
   });
   assert.match(await own.read("personal:alice"), /LEGACY_SENTINEL/);
-  assert.deepEqual(await own.query("personal:alice", "SENTINEL"), ["OPAQUE_SENTINEL"]);
+  assert.deepEqual(
+    (await own.query("personal:alice", "SENTINEL")).map(({ text }) => text),
+    ["OPAQUE_SENTINEL"],
+  );
 });
 
 test("empty audience and authorization lookup failures fail closed", async () => {
@@ -214,8 +221,8 @@ test("edits refuse hidden facts as missing and foreign notebooks as denied, with
 test("a structured provider's opaque query cannot resurrect denied source records", async () => {
   const f = fixture();
   f.put("group:room", "PRIVATE_SENTINEL", "sensitive", "group:source");
-  f.raw.query = async () => ["PRIVATE_SENTINEL"];
-  f.raw.recall = async () => [{ text: "PRIVATE_SENTINEL", score: 0.2 }];
+  f.raw.query = async () => [{ text: "PRIVATE_SENTINEL" }];
+  f.raw.recall = async () => [{ text: "PRIVATE_SENTINEL" }];
   const view = disclosedMemory(f.raw, f.access);
   assert.deepEqual(await view.query("group:room", "SENTINEL"), []);
   assert.deepEqual(await view.recall("group:room"), []);
@@ -246,10 +253,10 @@ test("each routed provider is filtered independently and a failure does not invo
   let captures = 0;
   const wrapped = { ...routed, capture: async () => ++captures };
   const view = disclosedMemory(wrapped, first.access);
-  assert.deepEqual(await view.query("personal:alice", "SENTINEL"), [
-    "#2 (2026-01-02) FIRST_ORDINARY_SENTINEL",
-    "#2 (2026-01-02) SECOND_ORDINARY_SENTINEL",
-  ]);
+  assert.deepEqual(
+    (await view.query("personal:alice", "SENTINEL")).map(({ text }) => text),
+    ["#2 (2026-01-02) FIRST_ORDINARY_SENTINEL", "#2 (2026-01-02) SECOND_ORDINARY_SENTINEL"],
+  );
   assert.doesNotMatch(recallText(await view.recall("personal:alice")), /PRIVATE_SENTINEL/);
   await view.capture("personal:alice", ["new fact"], 1);
   assert.equal(captures, 1);
@@ -273,7 +280,7 @@ test("source decisions are shared within one read but never cached across reads"
 });
 
 test("complete memory audience rejects external or unresolved members rather than dropping them", async () => {
-  const directory = createDirectoryStore();
+  const directory = createPostgresDirectoryStore(testDatabaseUrl());
   await directory.replace([{ principalId: "alice", displayName: "Alice", type: "internal" }]);
   await directory.replaceChannels(
     [{ channelId: "room", name: "room", isPrivate: true }],
@@ -299,7 +306,7 @@ test("complete memory audience rejects external or unresolved members rather tha
 test("a recall-only routed provider still reaches prompt recall through disclosure", async () => {
   const f = fixture();
   const brain: MemoryService = {
-    recall: async () => [{ text: "BRAIN_FACT", score: 0.2 }],
+    recall: async () => [{ text: "BRAIN_FACT" }],
     capture: async () => 0,
     query: async () => [],
     read: async () => "",
@@ -323,8 +330,11 @@ test("semantic recall ranks only currently disclosed facts and rechecks membersh
   const queries: string[][] = [];
   const semantic = createSemanticMemoryService(f.raw, async () => ({ id: "test", embed: async () => [[1, 0]] }), {
     async search(input) {
-      queries.push(input.facts.map((fact) => fact.id));
-      return input.facts.map((fact) => ({ factId: fact.id, hash: fact.hash, score: 1 }));
+      queries.push([...input.ids]);
+      const facts = f.notebooks.get(input.scope) ?? [];
+      return facts
+        .filter((fact) => input.ids.includes(fact.id))
+        .map((fact) => ({ factId: fact.id, updatedAt: fact.updatedAt, score: 1 }));
     },
   });
   const view = disclosedMemory(semantic, f.access);

@@ -48,7 +48,7 @@ When the chatting user is an org admin, the self-API additionally accepts the or
 notebook as a target:
 
 ```bash
-curl -fsS -X POST "$AGENT_API_URL/v1/memory/facts" \
+curl -sS --fail-with-body -X POST "$AGENT_API_URL/v1/memory/facts" \
   -H "x-agent-capability: $AGENT_API_TOKEN" \
   -H "content-type: application/json" \
   -d '{"scope":"org","facts":["..."]}'
@@ -61,6 +61,25 @@ wording with the admin before writing and keep personal facts out of it. A `403 
 memory writes require an org admin` means the user isn't one — say so rather than
 retrying (`GET $AGENT_API_URL/v1/admin/whoami` answers it definitively).
 
+## A member's own memory brain
+
+A member who runs their own gbrain can make it their personal memory, on a turn they sent
+(triggered turns are refused). Call the self-API as them:
+
+1. `GET $AGENT_API_URL/v1/memory/brain` returns what they have connected and `principalId`,
+   the id their gbrain must link to their gbrain member. On their gbrain they also need a
+   confidential client-credentials client that may attest an actor.
+2. `PUT $AGENT_API_URL/v1/memory/brain` with `{"url":"https://…/mcp","clientId":"…"}`
+   (optionally `label`). The URL must be public `https://`. Never ask for or
+   send the client secret: `clientSecret` is refused here.
+3. Mint the secret link for the returned `brain.id` (see the `secret-drop` skill). The form
+   shows them where their memory goes before they submit.
+4. `disabled` in the reply says why it isn't serving: `secret_missing` until they use the link,
+   `member_brains_off` when an org admin has turned members' brains off.
+
+Once it serves, recall and explicit writes for their personal memory also go to that brain,
+attested as them, and their notebook keeps working. `DELETE` disconnects it.
+
 ## Failure modes
 
 - "memory isn't available in this conversation" — this conversation's memory policy
@@ -69,3 +88,7 @@ retrying (`GET $AGENT_API_URL/v1/admin/whoami` answers it definitively).
   written — save the fact on a normal turn instead.
 - `401 unauthorized` from the self-API — your token expired mid-turn; this resolves on
   the next turn.
+- `502` with an `application/problem+json` body from `/v1/memory/facts` or
+  `/v1/memory/search` — a memory provider failed. `added` (or `results`) is what still
+  worked, and each entry in `problems` names the provider, what happened and a `fix`.
+  Don't send the same facts again; tell the user which provider failed and its fix.

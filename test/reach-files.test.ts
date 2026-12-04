@@ -5,7 +5,8 @@ import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
-import { buildApp, type BuiltApp } from "../src/wiring.ts";
+import { type BuiltApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { createServer } from "../src/api/server.ts";
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { reachEnqueue } from "../src/reach/reach.ts";
@@ -13,6 +14,8 @@ import { scopeId } from "../src/types.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS } from "../src/auth/capability-token.ts";
 import { testConfig } from "./support/test-config.ts";
 import { selectDefaultSandbox } from "./support/default-sandbox.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 
 const SECRET = "reach-files-secret".repeat(3);
 
@@ -39,9 +42,7 @@ describe("POST /v1/reach with files", () => {
     });
 
   const seedFile = async (actorId: string, relPath: string, data: string) => {
-    const handle = await built.sandbox.provision([
-      { scopeId: scopeId("personal", actorId), mountPath: "", mode: "rw" },
-    ]);
+    const handle = await built.sandbox.provision(scopeId("personal", actorId));
     await built.sandbox.writeFile(handle, relPath, data);
     await built.sandbox.teardown(handle, { keepWarm: true });
   };
@@ -55,6 +56,7 @@ describe("POST /v1/reach with files", () => {
     ]);
     await selectDefaultSandbox(built, "U-carol", scopeId("personal", "U-carol"));
     server = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
       sandbox: built.sandbox,
       blobTransfer: built.blobTransfer,
@@ -63,8 +65,12 @@ describe("POST /v1/reach with files", () => {
       auditLog: built.auditLog,
       sandboxResources: built.sandboxResources,
     });
-    bare = createServer(built.app, { signingSecret: SECRET });
+    bare = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+      signingSecret: SECRET,
+    });
     noSandbox = createServer(built.app, {
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
       blobTransfer: built.blobTransfer,
       files: built.files,
@@ -102,7 +108,7 @@ describe("POST /v1/reach with files", () => {
   const secondSandbox = async (actorId: string) => {
     const scope = scopeId("personal", actorId);
     const resources = built.sandboxResources.forTurn({ actorId, scopeId: scope, isCurrent: async () => true });
-    return resources.create(actorId, scope, resources.defaultBackend());
+    return resources.create(actorId, scope, await resources.defaultBackend());
   };
 
   const readDelivered = async (deliveryId: string) => {
@@ -185,10 +191,7 @@ describe("POST /v1/reach with files", () => {
 
   it("reads workspace paths from an explicitly named sandbox_id instead of the default", async () => {
     const extra = await secondSandbox("U-carol");
-    const handle = await built.sandbox.provision(
-      [{ scopeId: scopeId("personal", "U-carol"), mountPath: "", mode: "rw" }],
-      { sandboxId: extra.id },
-    );
+    const handle = await built.sandbox.provision(scopeId("personal", "U-carol"), { sandboxId: extra.id });
     await built.sandbox.writeFile(handle, "only-here.md", "second box\n");
     await built.sandbox.teardown(handle, { keepWarm: true });
     const viaDefault = await post(
@@ -245,6 +248,73 @@ describe("POST /v1/reach with files", () => {
       { "x-agent-capability": await capDm("U-carol") },
     );
     assert.equal(malformed.status, 400);
+  });
+
+  it("refuses a Slack bot's turn a swarm computer it may not use, named by sandbox_id or as the default", async () => {
+    const scope = scopeId("personal", "U-carol");
+    const resources = built.sandboxResources.forTurn({
+      actorId: "U-carol",
+      scopeId: scope,
+      isCurrent: async () => true,
+    });
+    const worker = await resources.create(
+      "U-carol",
+      scope,
+      await resources.defaultBackend(),
+      "Swarm worker",
+      undefined,
+      undefined,
+      undefined,
+      "no-such-swarm",
+    );
+    const handle = await built.sandbox.provision(scope, { sandboxId: worker.id });
+    await built.sandbox.writeFile(handle, "plan.md", "carol's plan\n");
+    await built.sandbox.teardown(handle, { keepWarm: true });
+    const send = async (botActor: boolean, sandboxId?: string, files: unknown[] = ["plan.md"]) =>
+      post(
+        base,
+        "/v1/reach",
+        { text: "plan", recipient: "Alice", files, ...(sandboxId ? { sandbox_id: sandboxId } : {}) },
+        {
+          "x-agent-capability": await mintCapabilityToken(
+            {
+              actorId: "U-carol",
+              scopeId: scope,
+              exp: Date.now() + CAPABILITY_TTL_MS,
+              ...(botActor ? { botActor } : {}),
+            },
+            SECRET,
+          ),
+        },
+      );
+    const bot = await send(true, worker.id);
+    assert.equal(bot.status, 403);
+    assert.deepEqual(await bot.json(), {
+      error: "forbidden",
+      message: "a Slack bot's turn can use only a computer it made that no person has used",
+    });
+    const person = await send(false, worker.id);
+    assert.equal(person.status, 200);
+    assert.deepEqual(await readDelivered(((await person.json()) as any).deliveryId), ["plan.md:carol's plan\n"]);
+    const previousDefault = (await resources.resolve(scope))?.id ?? null;
+    await resources.setDefault("U-carol", scope, worker.id);
+    try {
+      const botDefault = await send(true);
+      assert.equal(botDefault.status, 403);
+      assert.equal(((await botDefault.json()) as any).error, "forbidden");
+      const botStored = await send(true, undefined, [
+        { file_id: await storeFile("U-carol", "stored.txt", "from Files\n") },
+      ]);
+      assert.equal(botStored.status, 200);
+      assert.deepEqual(await readDelivered(((await botStored.json()) as any).deliveryId), ["stored.txt:from Files\n"]);
+      const personDefault = await send(false);
+      assert.equal(personDefault.status, 200);
+      assert.deepEqual(await readDelivered(((await personDefault.json()) as any).deliveryId), [
+        "plan.md:carol's plan\n",
+      ]);
+    } finally {
+      await resources.setDefault("U-carol", scope, previousDefault);
+    }
   });
 
   it("composes named workspace files into the delivery as attachments (the silent-drop bug)", async () => {

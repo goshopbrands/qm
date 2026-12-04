@@ -5,7 +5,6 @@ import type { AppHelpers } from "./app-helpers.ts";
 import { cronVisibility } from "./app-messaging.ts";
 import { canAdministerWebhook } from "./control-service.ts";
 import {
-  createMemoryResourceSearch,
   resourceHit,
   type ResourceCandidate,
   type ResourceKind,
@@ -19,49 +18,15 @@ export function createResourceSearchMethods(
   app: App,
   helpers: AppHelpers,
 ): Pick<App, "searchResources"> {
-  const store =
-    deps.resourceSearch ??
-    createMemoryResourceSearch(async (kind) => {
-      const defaults = { scopeId: scopeId("org", ""), ownerScopeId: scopeId("org", ""), createdBy: "", owner: "" };
-      switch (kind) {
-        case "skills":
-          return (await deps.skills.list()).map((s) => ({
-            ...defaults,
-            ...s,
-            title: s.manifest.name,
-            description: s.manifest.description,
-          }));
-        case "crons":
-          return (await deps.crons.list()).map((c) => ({
-            ...defaults,
-            ...c,
-            title: c.title ?? "",
-            description: `${c.action ?? ""} ${c.message ?? ""}`,
-          }));
-        case "deploys":
-          return (await deps.deploy.listDeployments()).map((d) => ({
-            ...defaults,
-            ...d,
-            title: d.displayName ?? d.name ?? "",
-            description: d.name ?? "",
-          }));
-        case "webhooks":
-          return (await deps.webhooks.list()).map((w) => ({
-            ...defaults,
-            ...w,
-            title: w.action,
-            description: w.verification.scheme,
-          }));
-      }
-    });
+  const store = deps.resourceSearch;
   return {
-    async searchResources(principalId, query) {
+    async searchResources(tenant, principalId, query) {
       query = query.slice(0, 500);
       if (query.trim().length < 2 || !searchTerms(query).length) return { hits: [], failed: [], limited: [] };
       let visibleSkills = new Set<string>();
       let crons: ReturnType<typeof cronVisibility> | undefined;
       let person: ReturnType<App["personMatcher"]> | undefined;
-      const canSee = async (kind: ResourceKind, row: ResourceCandidate): Promise<boolean> => {
+      const canSee = async (kind: Exclude<ResourceKind, "deploys">, row: ResourceCandidate): Promise<boolean> => {
         switch (kind) {
           case "skills":
             if (await helpers.canManageSkill(row, principalId)) return true;
@@ -70,11 +35,9 @@ export function createResourceSearchMethods(
           case "crons":
             crons ??= cronVisibility(deps, helpers, principalId);
             return (await crons).canSee(row);
-          case "deploys":
-            return (await helpers.principalGitPermission(row, principalId)) !== null;
           case "webhooks":
             person ??= app.personMatcher(principalId);
-            return canAdministerWebhook(app, row, principalId, await person);
+            return canAdministerWebhook(app, row, { actorId: principalId }, await person);
         }
       };
       const kinds: ResourceKind[] = ["skills", "crons", "deploys", "webhooks"];
@@ -88,9 +51,13 @@ export function createResourceSearchMethods(
           const { ordered, granted } = await skillVisibilityContext(deps, helpers, principalId, homes);
           visibleSkills = new Set(visibleSkillRows(skills, ordered, granted).map((r) => r.skill.id));
         }
+        const deploys = kind === "deploys" ? await helpers.deploymentPermissions(tenant, rows, principalId) : [];
         for (let i = 0; i < rows.length; i += 20) {
           const batch = rows.slice(i, i + 20);
-          const allowed = await Promise.all(batch.map((row) => canSee(kind, row)));
+          const allowed =
+            kind === "deploys"
+              ? deploys.slice(i, i + 20).map((permission) => permission !== null)
+              : await Promise.all(batch.map((row) => canSee(kind, row)));
           for (const [j, row] of batch.entries()) {
             if (allowed[j]) hits.push(resourceHit(kind, row, query));
             if (hits.length === 8) {

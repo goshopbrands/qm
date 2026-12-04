@@ -407,12 +407,7 @@ test("reconcile stages the durable git bundle instead of a stale snapshot", asyn
   const p = provider(fake.api, [], blobs);
   const d = deployment();
   const commit = "a".repeat(40);
-  await p.reconcile!(d, version(2, "/unused", { commit }), {
-    gitBundle: Buffer.from("bundle"),
-    changedPaths: ["server.js"],
-    deletedPaths: [],
-    allPaths: ["server.js"],
-  });
+  await p.reconcile!(d, version(2, "/unused", { commit }), Buffer.from("bundle"));
 
   const config = fake.configs[0]!;
   assert.equal(config.files, undefined);
