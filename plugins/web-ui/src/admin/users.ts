@@ -118,6 +118,29 @@ function users(page: AdminPage, initial: any) {
     const hidden = showOffboarded ? 0 : offboarded;
     const admins = (data.grants || []).filter((g: any) => g.role === "org_admin").length;
     const lastAdmin = (u: any) => u.admin?.role === "org_admin" && admins <= 1;
+    const roleActions = (u: any) =>
+      u.admin?.isAdmin
+        ? {
+            action: {
+              label: "Revoke",
+              danger: true,
+              disabled: busy || lastAdmin(u),
+              title: lastAdmin(u) ? "The last admin cannot be revoked." : "",
+              run: () => admin(u),
+            },
+          }
+        : {
+            node: html`<button type="button" class="btn compact rowbtn" ?disabled=${busy} @click=${() => admin(u)}>
+                Make admin</button
+              ><button
+                type="button"
+                class="btn compact rowbtn"
+                ?disabled=${busy}
+                @click=${() => admin(u, "org_manager")}
+              >
+                Make manager
+              </button>`,
+          };
     render(
       html`${pageHeader({
           count: `${roster.length} users · ${admins} admins${hidden ? ` · ${hidden} offboarded hidden` : ""}`,
@@ -177,7 +200,7 @@ function users(page: AdminPage, initial: any) {
                   : ""
               }
               ${table(
-                ["Principal", "Role", "Last seen", "Sessions", "Turns", "", ""],
+                ["Principal", "Role", "Last seen", "Sessions", "Turns", ""],
                 roster.map((u: any) => [
                   {
                     node: html`<a href=${userHref(page, u)} title=${u.principalId}
@@ -191,20 +214,7 @@ function users(page: AdminPage, initial: any) {
                   { text: u.lastSeenAt ? relTime(u.lastSeenAt) : "-", cls: "num" },
                   { text: String(u.sessionCount), cls: "num" },
                   { text: String(u.turnCount), cls: "num" },
-                  page.fullAdmin
-                    ? {
-                        action: {
-                          label: u.admin?.isAdmin ? "Revoke" : "Make admin",
-                          danger: !!u.admin?.isAdmin,
-                          disabled: busy || lastAdmin(u),
-                          title: lastAdmin(u) ? "The last admin cannot be revoked." : "",
-                          run: () => admin(u),
-                        },
-                      }
-                    : "",
-                  page.fullAdmin && !u.admin?.isAdmin
-                    ? { action: { label: "Make manager", disabled: busy, run: () => admin(u, "org_manager") } }
-                    : "",
+                  page.fullAdmin ? roleActions(u) : "",
                 ]),
                 "No users match.",
               )}`,

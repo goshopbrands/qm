@@ -73,8 +73,7 @@ export async function authorizeAdmin(
     return null;
   }
   const actor = adminActorFrom(ctx);
-  const standing = actor ? await adminStanding(deps, tenantOf(ctx), actor.id) : "member";
-  if (standing === "inactive") {
+  if (actor && !(await activePrincipal(deps, actor.id))) {
     sendJson(res, 403, { error: "forbidden", message: "this principal is no longer active" });
     return null;
   }
