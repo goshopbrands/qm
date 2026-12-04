@@ -161,7 +161,7 @@ export function adminMounter(options: {
   base: string;
   apiBase: string;
   org: () => string;
-  fullAdmin?: () => boolean;
+  fullAdmin: () => boolean;
   host: (view: string) => HTMLElement;
   go: (url: string, replace?: boolean) => void;
 }): () => Promise<void> {
@@ -182,7 +182,7 @@ export function adminMounter(options: {
       session: route.session,
       params: route.params,
       apiBase: options.apiBase,
-      fullAdmin: options.fullAdmin ? options.fullAdmin() : true,
+      fullAdmin: options.fullAdmin(),
       api: (method, path, body) => adminApi(options.apiBase, method, path, body),
       href: (view, params, path) => settingsHref(options.base, view, params, path),
       go: options.go,
