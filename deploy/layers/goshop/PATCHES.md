@@ -216,8 +216,7 @@ provider and make it the org's default model, which sends every scope's prompts 
 provider's endpoint; both settings were allowed on 2026-09-29 and are left for the operator to
 reconsider.
 
-Classified in the v0.1.19 sync on 2026-12-04 by the default-deny rule, for the operator to
-revisit:
+Decided by the operator on 2026-12-04 in the v0.1.19 sync:
 
 - Denied: offboarding and reactivating a user, which changes who can sign in, like grants and
   teammate invites.
