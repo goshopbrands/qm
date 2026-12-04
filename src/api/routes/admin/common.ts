@@ -8,6 +8,16 @@ import { adminScopeReader, orgScope, requireScopedAdmin } from "../shared.ts";
 import { MANAGER_SCOPE_REFUSED } from "../../../admin/manager-access.ts";
 import { type ApiCtx } from "../route.ts";
 
+export async function refusedUnreadable(
+  ctx: Pick<ApiCtx, "res">,
+  canRead: Awaited<ReturnType<typeof adminScopeReader>>,
+  scope: string,
+): Promise<boolean> {
+  if (!canRead || (await canRead(scope))) return false;
+  sendJson(ctx.res, 403, { error: "forbidden", message: MANAGER_SCOPE_REFUSED });
+  return true;
+}
+
 export async function requireScopedResource<T>(
   ctx: ApiCtx,
   load: () => Promise<T | null | undefined> | T | null | undefined,
@@ -23,10 +33,7 @@ export async function requireScopedResource<T>(
     return null;
   }
   const canRead = await adminScopeReader(ctx, authz.actor);
-  if (canRead && !(await canRead(scopeOf(record)))) {
-    sendJson(ctx.res, 403, { error: "forbidden", message: MANAGER_SCOPE_REFUSED });
-    return null;
-  }
+  if (await refusedUnreadable(ctx, canRead, scopeOf(record))) return null;
   if (parseScopeId(authz.scope).kind !== "org" && scopeOf(record) !== authz.scope) {
     if (scopeMismatch === "forbid") {
       sendJson(ctx.res, 403, { error: "forbidden", message: `${noun} is outside the requested scope` });

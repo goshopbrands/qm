@@ -50,16 +50,20 @@ export function adminActorFrom(ctx: Pick<ApiCtx, "req" | "deps" | "capability" |
   return actor ? { ...actor, id: canonicalPerson(actor.id) } : null;
 }
 
+async function adminRole(deps: ServerDeps, tenant: Tenant, principalId: string) {
+  const id = canonicalPerson(principalId);
+  if (!(await activePrincipal(deps, id))) return "inactive";
+  return adminStatusFromGrants((await deps.admin?.listGrants(tenant)) ?? [], id).role;
+}
+
 export async function adminStanding(
   deps: ServerDeps,
   tenant: Tenant,
   principalId: string,
 ): Promise<"inactive" | "admin" | "member"> {
-  const id = canonicalPerson(principalId);
-  if (!(await activePrincipal(deps, id))) return "inactive";
-  return adminStatusFromGrants((await deps.admin?.listGrants(tenant)) ?? [], id).role === "org_admin"
-    ? "admin"
-    : "member";
+  const role = await adminRole(deps, tenant, principalId);
+  if (role === "inactive") return role;
+  return role === "org_admin" ? "admin" : "member";
 }
 
 export async function authorizeAdmin(
@@ -73,11 +77,11 @@ export async function authorizeAdmin(
     return null;
   }
   const actor = adminActorFrom(ctx);
-  if (actor && !(await activePrincipal(deps, actor.id))) {
+  const role = actor ? await adminRole(deps, tenantOf(ctx), actor.id) : undefined;
+  if (role === "inactive") {
     sendJson(res, 403, { error: "forbidden", message: "this principal is no longer active" });
     return null;
   }
-  const role = actor && adminStatusFromGrants(await admin.listGrants(tenantOf(ctx)), actor.id).role;
   if (actor && role) {
     const refusal =
       role === "org_admin"

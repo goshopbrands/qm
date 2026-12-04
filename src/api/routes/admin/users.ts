@@ -15,9 +15,8 @@ import { normalizeInboundExpiresAt } from "../../expiry.ts";
 import { detectOnboardingStatus, setOnboardingStatus, type OnboardingStatus } from "../../../onboarding/onboarding.ts";
 import { sendJson } from "../../http.ts";
 import { adminScopeReader, audit, authorizeAdmin, isObj, orgScope } from "../shared.ts";
-import { MANAGER_SCOPE_REFUSED } from "../../../admin/manager-access.ts";
 import { tenantOf, type ApiCtx } from "../route.ts";
-import { personNamer } from "./common.ts";
+import { personNamer, refusedUnreadable } from "./common.ts";
 import { trimTrailingSlashes } from "../../../util/text.ts";
 
 const EXTERNAL_ORG_ADMIN_PORTAL_ONLY =
@@ -403,11 +402,7 @@ export async function resolveAdminUser(deps: ApiCtx["deps"], requested: string) 
 async function readableAdminUser(ctx: ApiCtx, actor: { id: string }) {
   const resolved = await resolveAdminUser(ctx.deps, ctx.params.principalId!);
   const canRead = await adminScopeReader(ctx, actor);
-  if (canRead && !(await canRead(makeScopeId("personal", resolved.principalId)))) {
-    sendJson(ctx.res, 403, { error: "forbidden", message: MANAGER_SCOPE_REFUSED });
-    return null;
-  }
-  return resolved;
+  return (await refusedUnreadable(ctx, canRead, makeScopeId("personal", resolved.principalId))) ? null : resolved;
 }
 
 export async function getUserDetail(ctx: ApiCtx): Promise<void> {
